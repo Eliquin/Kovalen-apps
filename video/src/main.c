@@ -4,18 +4,22 @@
  *
  *   video                  the window with an "Open..." button
  *   video FILE             play FILE (Files opens videos this way)
- *   video --selftest       check the player without a window or a sound
- *                          card: every clip of the test disk
- *                          (/disk/Kovalen/av) played for a second, its
- *                          pictures in order, seeking, subtitles (the
- *                          file's tracks and an .srt beside it), the
- *                          damaged clips (/disk/Kovalen/avbad) ending by
- *                          themselves; exit code 0 when all pass (the
- *                          kernel tests run it)
+ *   video --selftest       the app's self-test (app.conf's selftest line,
+ *                          run by Kovalen's app test runner): the engine
+ *                          without a window or a sound card - every clip
+ *                          of the test disk (/disk/Kovalen/av) played for
+ *                          a second, its pictures in order, seeking,
+ *                          subtitles (the file's tracks and an .srt beside
+ *                          it), the damaged clips (/disk/Kovalen/avbad)
+ *                          ending by themselves - then, as child
+ *                          processes, its command line, the window check
+ *                          and the benchmark on the desktop (skipped
+ *                          without one); exit code 0 when all pass
  *   video --selftest window FILE
- *                          the window test (tests/video_test.c): plays
- *                          FILE in full screen, pauses after a second and
- *                          says which pixel it drew where
+ *                          the window check alone: plays FILE in full
+ *                          screen, pauses after a second, and has the
+ *                          runner's screen probe confirm the pixel it
+ *                          drew is on the screen
  *   video --bench FILE [SECONDS] [--scaler NAME] [--window]
  *                          as fast as it goes, no clock and no sound: the
  *                          pictures decoded per second, then decoded,
@@ -68,6 +72,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -98,7 +103,14 @@ int video_bench(int argc, char **argv);
 #define RESUME_MAX       8          /* files whose place is remembered            */
 #define RESUME_MIN_S     10.0       /* closer than this to either end: start over */
 #define BAR_H            76
-#define WINDOW_TEST_FILE "/tmp/video.shown"
+/* Kovalen's screen probe (its docs/APPS-SDK.md section 3): under its app
+ * test runner this folder exists; the player writes there which pixel of
+ * the picture it drew where, and the runner, which can see the screen,
+ * answers whether the screen shows it. */
+#define PROBE_DIR    "/tmp/selftest-screen"
+#define PROBE_FILE   PROBE_DIR "/probe"
+#define ANSWER_FILE  PROBE_DIR "/answer"
+#define EXIT_NO_DESKTOP 3                           /* --selftest window: no window */
 
 enum hit { HIT_NONE, HIT_PICTURE, HIT_BAR, HIT_SEEK, HIT_PLAY, HIT_MUTE, HIT_VOLUME,
            HIT_FULLSCREEN, HIT_OPEN, HIT_DIALOG_OPEN, HIT_DIALOG_CANCEL, HIT_DIALOG_FIELD };
@@ -150,7 +162,8 @@ static struct {
 
     /* video --selftest window */
     bool              test;
-    int               test_stage;                   /* 0 playing, 1 pausing, 2 done */
+    int               test_stage;                   /* 0 playing, 1 pausing, 2 probed */
+    int               test_probe;                   /* 0 waiting, 1 ok, -1 wrong, 2 none */
     long              test_presented;
     double            test_last_pts;
     bool              test_order_broken;
@@ -615,14 +628,23 @@ static void present(uint64_t at_ns)
          * pixels are the screen's). */
         struct gfx_surface *s = wm_window_surface(app.window);
         int32_t y = s->height / 2;
+        app.test_probe = -1;                        /* until a pixel is found */
         for (int32_t x = s->width / 2; x < s->width; x++) {
             uint32_t px = s->pixels[(size_t)y * s->stride + x] & 0xFFFFFF;
             if (px != 0) {
-                FILE *f = fopen(WINDOW_TEST_FILE, "w");
-                if (f != NULL) {
-                    fprintf(f, "%d %d %06x\n", (int)x, (int)y, (unsigned)px);
-                    fclose(f);
+                struct stat st;
+                app.test_probe = 2;                 /* no runner: nobody to ask */
+                if (stat(PROBE_DIR, &st) == 0) {
+                    remove(ANSWER_FILE);
+                    FILE *f = fopen(PROBE_FILE ".new", "w");
+                    if (f != NULL) {
+                        fprintf(f, "%d %d %06x\n", (int)x, (int)y, (unsigned)px);
+                        if (fclose(f) == 0 && rename(PROBE_FILE ".new", PROBE_FILE) == 0)
+                            app.test_probe = 0;
+                    }
                 }
+                printf("video --selftest window: drew %06x at %d,%d\n", (unsigned)px, (int)x,
+                       (int)y);
                 break;
             }
         }
@@ -892,6 +914,21 @@ static void test_step(void)
 {
     if (!app.test || !app.loaded)
         return;
+    if (app.test_stage == 2) {
+        /* The picture is shown: the runner's answer (or none to wait for). */
+        FILE *f = app.test_probe == 0 ? fopen(ANSWER_FILE, "r") : NULL;
+        if (f != NULL) {
+            char line[200] = "";
+            if (fgets(line, sizeof line, f) != NULL) {
+                app.test_probe = strncmp(line, "ok", 2) == 0 ? 1 : -1;
+                printf("video --selftest window: the screen probe says: %s", line);
+            }
+            fclose(f);
+        }
+        if (app.test_probe != 0)
+            app.quit = true;
+        return;
+    }
     int32_t sw, sh, work;
     wm_screen_size(&sw, &sh, &work);
     if (app.test_stage == 0 && app.width == sw && app.height == sh &&
@@ -932,7 +969,7 @@ static int run_window(const char *file)
     if (app.window == NULL) {
         fprintf(stderr, "video: no window: %s\n", error_name(-err));
         settings_close(app.prefs);
-        return 1;
+        return app.test ? EXIT_NO_DESKTOP : 1;
     }
     struct sigaction sa = { 0 };
     sa.sa_handler = on_sigterm;
@@ -943,7 +980,6 @@ static int run_window(const char *file)
         open_file(file);
     set_title();
     if (app.test) {
-        remove(WINDOW_TEST_FILE);
         set_fullscreen(true);
     }
     present(uptime_ns());
@@ -993,11 +1029,15 @@ static int run_window(const char *file)
     int code = 0;
     if (app.test) {
         bool shown = app.test_stage == 2;
-        printf("video --selftest window: %ld pictures presented%s, %ld dropped, %s\n",
+        const char *probe = app.test_probe == 1 ? "on the screen"
+                          : app.test_probe == 2 ? "not checked on the screen (no runner)"
+                          : app.test_probe == -1 ? "NOT ON THE SCREEN" : "NO ANSWER from the runner";
+        printf("video --selftest window: %ld pictures presented%s, %ld dropped, %s, %s\n",
                app.test_presented, app.test_order_broken ? " OUT OF ORDER" : " in order",
                app.loaded ? app.engine.dropped : 0, shown ? "a paused picture shown"
-                                                          : "NO paused picture");
-        code = shown && !app.test_order_broken && app.test_presented >= 5 ? 0 : 1;
+                                                          : "NO paused picture", probe);
+        code = shown && !app.test_order_broken && app.test_presented >= 5 &&
+               (app.test_probe == 1 || app.test_probe == 2) ? 0 : 1;
     }
     close_file();
     save_settings();
@@ -1012,7 +1052,7 @@ static int usage(FILE *out)
     fprintf(out,
             "usage: video [FILE]                   play FILE (or open the window to choose one)\n"
             "       video --selftest               check the player on the test disk's clips\n"
-            "       video --selftest window FILE   the kernel test's window check\n"
+            "       video --selftest window FILE   only the window check (part of --selftest)\n"
             "       video --bench FILE [SECONDS] [--scaler NAME] [--window]\n"
             "                                      decode, scale and present as fast as it goes\n"
             "                                      (no clock, no sound; default 10 s, full screen;\n"

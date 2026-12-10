@@ -45,11 +45,13 @@ Kovalen's `docs/APPS-SDK.md` describes the SDK.
 make test-video
 ```
 
-This boots Kovalen's test kernel in QEMU with the app's kernel test
-(`video/tests/`) compiled in and `build/video.kapp` on the test disk. The
-test installs the package the owner's way, runs the player's checks
-(command line, every test clip, a picture on the desktop, the benchmark),
-then uninstalls it.
+This boots Kovalen in QEMU with `build/video.kapp` on the test disk.
+Kovalen's app test runner installs the package the owner's way, starts
+the desktop, runs the app's own self-test (the `selftest` line in its
+`app.conf`: here `video --selftest`, which checks the command line, every
+test clip, a picture on the screen and the benchmark), then uninstalls it.
+No code of the app's is compiled into Kovalen: an app is tested only
+through what any app can use.
 
 ## Branches
 
@@ -58,8 +60,10 @@ a branch of its own (`video/...`) and is merged back when its test passes.
 
 ## Adding an app
 
-1. Make a folder `NAME/` with `app.conf`, `src/`, `tests/` and `NAME.mk`
-   (copy `video/video.mk`).
+1. Make a folder `NAME/` with `app.conf`, `src/` and `NAME.mk` (copy
+   `video/video.mk`). In `app.conf`, set `requires` to the app interface
+   it is built for and `selftest` to the command that checks it (Kovalen's
+   `docs/APPS-SDK.md`, sections 1 and 3).
 2. Add `NAME` to `APPS` in the `GNUmakefile`.
 
 ## Licences

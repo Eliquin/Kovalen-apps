@@ -8,7 +8,8 @@
 #                       reading: they are built into the program),
 #                       licenses/ (FFmpeg's, dav1d's and musl's notices,
 #                       SOURCE.txt: where their exact source is)
-#   make test-video   its kernel test (tests/video_test.c) in QEMU
+#   make test-video   its self-test (video --selftest) run installed, on
+#                     Kovalen's desktop in QEMU, by Kovalen's app test runner
 #
 # A musl program linked statically with FFmpeg's libraries and the bridge
 # (libkovalen-musl.a: the window, drawing and sound), with an 8 MiB main
@@ -49,4 +50,4 @@ video: $(BUILD)/video.kapp
 	@ls -l $<
 
 test-video: $(BUILD)/video.kapp
-	$(call test-run,video,video_app)
+	$(call test-run,video)

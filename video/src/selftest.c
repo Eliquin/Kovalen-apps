@@ -22,8 +22,17 @@
  *      found, chosen, its text shown;
  *   5. every damaged clip in BADDIR, played as fast as it decodes: it
  *      opens or is refused, and ends by itself.
+ *   6. the player as a whole, each a child process of this one (the
+ *      installed program again, AT_EXECFN): its command line (--help,
+ *      refusing a wrong one); with clips and a desktop, the window check
+ *      (video --selftest window CLIP: full screen, a second played, paused,
+ *      the pixel it drew confirmed by Kovalen's screen probe) and the
+ *      benchmark once through (video --bench bench.mp4 0). Without a
+ *      desktop those two are skipped and say so.
  * Prints "video selftest: all checks passed", exit 0; else what failed,
- * exit 1. Without clips (no ffmpeg on the build machine) only 1 runs.
+ * exit 1. Without clips (no ffmpeg on the build machine) only 1 and the
+ * command line run. This is app.conf's selftest line: Kovalen's app test
+ * runner runs it installed, on its desktop (Kovalen's docs/APPS-SDK.md).
  *
  * --bench FILE [SECONDS] [--scaler NAME] [--window]: see main.c.
  */
@@ -34,7 +43,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/auxv.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 
 #include <libavutil/cpu.h>
@@ -452,6 +465,66 @@ static void check_damaged(const char *dir)
            files, refused, pictures);
 }
 
+/* ------------------------------------------------- the player as a whole */
+
+/* argv run as a child (the program itself), at most ms; its exit code,
+ * or -1 if it could not start, -2 if it hung and was stopped. */
+static int run_self(const char *const *argv, long ms)
+{
+    const char *self = (const char *)getauxval(AT_EXECFN);
+    if (self == NULL || self[0] == '\0')
+        return -1;
+    pid_t pid;
+    if (posix_spawn(&pid, self, NULL, NULL, (char *const *)argv, NULL) != 0)
+        return -1;
+    for (long waited = 0;; waited += 50) {
+        int status;
+        pid_t got = waitpid(pid, &status, WNOHANG);
+        if (got == pid)
+            return WIFEXITED(status) ? WEXITSTATUS(status) : -2;
+        if (got < 0)
+            return -1;
+        if (waited >= ms) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            return -2;
+        }
+        struct timespec t = { 0, 50 * 1000 * 1000 };
+        nanosleep(&t, NULL);
+    }
+}
+
+static void check_as_a_whole(const char *av, bool clips)
+{
+    const char *help[] = { "video", "--help", NULL };
+    CHECK(run_self(help, WAIT_LIMIT_MS) == 0, "video --help");
+    const char *wrong[] = { "video", "--loud", NULL };
+    CHECK(run_self(wrong, WAIT_LIMIT_MS) == 2, "video --loud is refused");
+    const char *two[] = { "video", "a.mkv", "b.mkv", NULL };
+    CHECK(run_self(two, WAIT_LIMIT_MS) == 2, "two files are refused");
+    fflush(stdout);
+    if (!clips)
+        return;
+
+    char clip[1024], bench[1024];
+    snprintf(clip, sizeof clip, "%s/h264-aac-movtext.mp4", av);
+    snprintf(bench, sizeof bench, "%s/bench.mp4", av);
+    const char *window[] = { "video", "--selftest", "window", clip, NULL };
+    int code = run_self(window, 180000);
+    if (code == 3) {
+        printf("video selftest: no desktop: the window check and the benchmark skipped\n");
+        return;
+    }
+    CHECK(code == 0, "the window check (exit %d)", code);
+    fflush(stdout);
+    struct stat st;
+    if (stat(bench, &st) == 0) {
+        const char *run[] = { "video", "--bench", bench, "0", NULL };
+        code = run_self(run, 600000);
+        CHECK(code == 0, "the benchmark (exit %d)", code);
+    }
+}
+
 /* -------------------------------------------------------------- the run */
 
 int video_selftest(int argc, char **argv)
@@ -487,6 +560,7 @@ int video_selftest(int argc, char **argv)
         check_external_srt(av);
         check_damaged(bad);
     }
+    check_as_a_whole(av, list != NULL);
     if (failures != 0) {
         printf("video selftest: %d checks FAILED\n", failures);
         return 1;

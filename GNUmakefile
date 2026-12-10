@@ -17,9 +17,9 @@
 # Its limine/, shim/ and external/ are what that checkout's own README
 # asks for; the SDK fetches what it needs into external/ with checksums.
 #
-# An app is FOLDER/ with FOLDER.mk (its rules, included below), app.conf,
-# src/ and tests/ (kernel tests, compiled into Kovalen's test kernel with
-# EXTRA_KTESTS). Adding an app: a new folder and its line in APPS.
+# An app is FOLDER/ with FOLDER.mk (its rules, included below), app.conf
+# (with `requires` and `selftest`) and src/. Adding an app: a new folder
+# and its line in APPS.
 # =============================================================================
 KOVALEN ?= kovalen
 KOVALEN := $(abspath $(KOVALEN))
@@ -42,12 +42,13 @@ $(SDK_MK): sdk
 include $(SDK_MK)
 endif
 
-# Run one app's kernel test (its tests/*.c) on Kovalen's test kernel, its
-# .kapp on the host disk (Kovalen's tests/run-tests.sh: TEST_KAPPS).
-# test-run,APP,KTEST-NAME
+# Test one app on Kovalen in QEMU: Kovalen's app test runner installs its
+# .kapp (put on the test disk: TEST_KAPPS), runs app.conf's selftest line
+# on the desktop, answers its screen probes and uninstalls it (Kovalen's
+# docs/APPS-SDK.md section 3). No code of the app's goes into Kovalen.
+# test-run,APP
 define test-run
-	$(MAKE) --no-print-directory -C $(KOVALEN) test-one KTEST=$(2) \
-	    EXTRA_KTESTS="$(abspath $(wildcard $(1)/tests/*.c))" \
+	$(MAKE) --no-print-directory -C $(KOVALEN) test-one KTEST=app_packages \
 	    TEST_KAPPS="$(HERE)/$(BUILD)/$(1).kapp"
 endef
 
