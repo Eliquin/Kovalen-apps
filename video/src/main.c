@@ -44,7 +44,8 @@
  * THE WINDOW: the picture, as large as fits with its shape kept (black
  * bars). Moving the mouse shows the controls at the bottom - play/pause,
  * the seek bar (click or drag), the time, mute and volume, full screen -
- * and they hide after 2 s while playing. Double-click the picture for
+ * and they hide after 2 s while playing (in full screen the pointer too,
+ * K343). Double-click the picture for
  * full screen. When a film stops before its end - the disk can't be
  * read, the file is damaged past what FFmpeg skips, the memory ran out,
  * the decoder fails on everything - it says so at the top left until it
@@ -100,6 +101,11 @@ int video_bench(int argc, char **argv);
 #define WINDOW_W_MIN     360
 #define WINDOW_H_MIN     240
 #define CONTROLS_MS      2000       /* the controls hide after this while playing */
+/* The pointer's shapes (Kovalen's user/wm/cursor.h): WM_CURSOR_NONE (6,
+ * K343) hides it over our picture; a desktop older than that shows the
+ * arrow instead, so asking costs nothing there. */
+#define POINTER_ARROW    0u
+#define POINTER_NONE     6u
 #define OSD_MS           2500       /* a message at the top left                  */
 #define DOUBLE_CLICK_MS  450
 #define SEEK_STEP        5.0
@@ -421,6 +427,19 @@ static bool controls_wanted(void)
     if (gfx_rect_contains(l.bar, app.mouse_x, app.mouse_y) && now_ms() - app.motion_ms < 60000)
         return true;
     return now_ms() - app.motion_ms < CONTROLS_MS;
+}
+
+/* In full screen the pointer hides with the controls (K343): 2 s without
+ * the mouse moving while playing; moving it shows both again. Only asked
+ * of the desktop when it changes. */
+static void update_pointer(void)
+{
+    static bool hidden;
+    bool hide = app.fullscreen && app.loaded && !controls_wanted();
+    if (hide == hidden || app.window == NULL)
+        return;
+    if (wm_window_set_cursor(app.window, hide ? POINTER_NONE : POINTER_ARROW) == 0)
+        hidden = hide;
 }
 
 static enum hit hit_test(int32_t x, int32_t y)
@@ -1029,6 +1048,7 @@ static int run_window(const char *file)
         int got = wm_wait_event(&ev, timeout);
         if (got < 0)
             break;
+        update_pointer();
         if (got > 0) {
             switch (ev.type) {
             case WM_EVENT_CLOSE:
