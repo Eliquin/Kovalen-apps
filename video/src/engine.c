@@ -30,6 +30,12 @@
  * once the sound has ended before the pictures, the clock is the
  * monotonic one, started when the first picture after a seek is taken.
  *
+ * STOPPING EARLY: a read that keeps failing (the disk, or a damaged
+ * stretch FFmpeg can't skip), an allocation that fails, or a decoder that
+ * fails on every packet it gets is not the end of the film: the reader
+ * ends the reading as at the end, and engine_stopped says why, for the
+ * window to show. A seek clears it and tries again.
+ *
  * SEEKING: avformat_seek_file to the keyframe at or before the target,
  * the queues emptied, the decoders flushed (a FLUSH packet with a new
  * serial), the sound stream flushed (AUDIO_STREAM_FLUSH); the decoders
@@ -55,7 +61,8 @@
 
 #define QUEUE_BYTES_MAX   (48u << 20)   /* packets waiting, at most (both queues)  */
 #define QUEUE_ENOUGH      48            /* packets each queue holds before pausing */
-#define READ_ERRORS_MAX   64            /* read errors in a row: the end            */
+#define READ_ERRORS_MAX   64            /* read errors in a row: it stops           */
+#define DECODE_FAILS_MAX  48            /* packets a decoder fails on in a row: too */
 #define WRITE_CHUNK       (VIDEO_RATE / 50)  /* frames per write: 20 ms             */
 #define DECODER_STACK     (8u << 20)    /* decoding runs in our threads too         */
 
@@ -173,6 +180,65 @@ static void picture_pop(struct engine *e, struct picture *out)
     e->picture_first = (e->picture_first + 1) % VIDEO_PICTURES_MAX;
     e->picture_count--;
     pthread_cond_signal(&e->picture_cond);
+}
+
+/* -------------------------------------------------------- stopping early */
+
+/* Under the lock: the file stops before its end, for `why` (the first
+ * reason is kept). Only for the serial playing now and not while a seek
+ * is pending: the seek tries again. `what` names the decoder ("video",
+ * "sound") for STOP_DECODE; err is FFmpeg's error, or 0. */
+static void stop_early(struct engine *e, int serial, enum engine_stop why, const char *what,
+                       int err)
+{
+    if (e->stop != STOP_NONE || serial != e->serial || e->seek_pending)
+        return;
+    char detail[AV_ERROR_MAX_STRING_SIZE + 4] = "";
+    if (err < 0 && why != STOP_MEMORY)
+        snprintf(detail, sizeof detail, " (%s)", av_err2str(err));
+    switch (why) {
+    case STOP_MEMORY:
+        snprintf(e->stop_text, sizeof e->stop_text, "It stopped: the player ran out of memory.");
+        break;
+    case STOP_READ:
+        snprintf(e->stop_text, sizeof e->stop_text, "It stopped: the disk could not be read%s.",
+                 detail);
+        break;
+    case STOP_DAMAGED:
+        snprintf(e->stop_text, sizeof e->stop_text,
+                 "It stopped: the file is damaged here and could not be read on%s.", detail);
+        break;
+    case STOP_DECODE:
+        snprintf(e->stop_text, sizeof e->stop_text, "It stopped: the %s could not be decoded%s.",
+                 what != NULL ? what : "file", detail);
+        break;
+    case STOP_NONE:
+        return;
+    }
+    e->stop = why;
+    pthread_cond_signal(&e->reader_cond);           /* the reader ends the reading */
+}
+
+/* Under the lock: a packet (or picture) a decoder failed on. Out of
+ * memory stops at once; so does a run of DECODE_FAILS_MAX failures (a
+ * good picture or sound resets *failing). */
+static void decoder_failed(struct engine *e, int serial, int *failing, const char *what, int err)
+{
+    e->decode_errors++;
+    if (err == AVERROR(ENOMEM))
+        stop_early(e, serial, STOP_MEMORY, what, err);
+    else if (++*failing >= DECODE_FAILS_MAX)
+        stop_early(e, serial, STOP_DECODE, what, err);
+}
+
+enum engine_stop engine_stopped(struct engine *e, char *why, size_t size)
+{
+    pthread_mutex_lock(&e->lock);
+    enum engine_stop stop = e->stop;
+    if (size > 0)
+        snprintf(why, size, "%s", stop != STOP_NONE ? e->stop_text : "");
+    pthread_mutex_unlock(&e->lock);
+    return stop;
 }
 
 /* ------------------------------------------------------------- decoders */
@@ -337,6 +403,8 @@ static void do_seek(struct engine *e, struct reader_state *rs, double target, in
 {
     bool unindexed = (e->fmt->iformat->flags & AVFMT_TS_DISCONT) && e->video_index >= 0;
     double from = target > e->start ? target : e->start;
+    if (e->fmt->pb != NULL)
+        e->fmt->pb->error = 0;                      /* a disk error before: try again */
     int err = seek_once(e, from, unindexed);
     for (int tries = 0, back = 1; unindexed && err >= 0 && from > e->start &&
                                   tries < LANDING_TRIES; tries++, back *= 2) {
@@ -371,6 +439,7 @@ static void do_seek(struct engine *e, struct reader_state *rs, double target, in
     e->sub_choice = sub;
     e->target = target;
     e->read_eof = e->video_eof = e->audio_eof = false;
+    e->stop = STOP_NONE;                            /* it tries again from here */
     e->base_valid = false;
     e->mono = e->stream < 0 || audio < 0;
     e->mono_started = false;
@@ -383,17 +452,45 @@ static void do_seek(struct engine *e, struct reader_state *rs, double target, in
     pthread_mutex_unlock(&e->lock);
 }
 
+/* Under the lock: the reading is over - the end, or stopped early. Each
+ * decoder gets an EOF and plays out what it has; when there is no memory
+ * for the EOF, its end is marked at once. */
+static void reader_end(struct engine *e, int serial, int audio)
+{
+    if (serial != e->serial)
+        return;
+    if (e->video_index >= 0 && !queue_put(&e->vq, PKT_EOF, NULL, serial, 0, audio))
+        e->video_eof = true;
+    if (audio >= 0 && !queue_put(&e->aq, PKT_EOF, NULL, serial, 0, audio))
+        e->audio_eof = true;
+    e->read_eof = true;
+}
+
+/* Why a read that failed for good stopped the film. */
+static enum engine_stop read_failure(int err)
+{
+    if (err == AVERROR(ENOMEM))
+        return STOP_MEMORY;
+    /* The system's errors (EIO and the like) are small negative numbers;
+     * FFmpeg's own (AVERROR_INVALIDDATA...) are four-letter tags. */
+    if (err > -4096)
+        return STOP_READ;
+    return STOP_DAMAGED;
+}
+
 static void *reader_main(void *arg)
 {
     struct engine *e = arg;
     struct reader_state rs = { .sdec = NULL, .sdec_index = SUB_OFF };
     AVPacket *pkt = av_packet_alloc();
     int errors = 0;
+    long packets = 0;                               /* read: for the self-test's fault */
     bool eof = false;
     reader_choose_subs(e, &rs, e->sub_choice);
     for (;;) {
         pthread_mutex_lock(&e->lock);
-        while (!e->abort && !e->seek_pending && (eof || queues_full(e)))
+        while (!e->abort && !e->seek_pending &&
+               (eof || (queues_full(e) && e->stop == STOP_NONE)))
             pthread_cond_wait(&e->reader_cond, &e->lock);
         if (e->abort) {
             pthread_mutex_unlock(&e->lock);
@@ -411,47 +508,57 @@ static void *reader_main(void *arg)
         }
         int serial = e->serial;
         int audio = e->audio_index;
+        if (pkt == NULL)
+            stop_early(e, serial, STOP_MEMORY, NULL, AVERROR(ENOMEM));
+        if (e->stop != STOP_NONE) {                 /* stopped early: no more reading */
+            reader_end(e, serial, audio);
+            pthread_mutex_unlock(&e->lock);
+            eof = true;
+            continue;
+        }
         pthread_mutex_unlock(&e->lock);
 
-        if (pkt == NULL)
-            break;
-        int err = av_read_frame(e->fmt, pkt);
+        bool fault = e->opt.fault != FAULT_NONE && packets >= e->opt.fault_after;
+        int err = fault && e->opt.fault == FAULT_READ ? AVERROR(EIO) : av_read_frame(e->fmt, pkt);
         if (err == AVERROR(EAGAIN)) {
             nap_ms(5);
             continue;
         }
         if (err < 0) {
             /* The end - or a damaged stretch: av_read_frame skips what it
-             * can by itself, so many errors in a row is the end too. */
-            if (err != AVERROR_EOF && !avio_feof(e->fmt->pb) && ++errors < READ_ERRORS_MAX)
+             * can by itself, so many errors in a row stop it, and say
+             * why. The disk's own error (the file's buffer keeps it)
+             * stops it at once. */
+            AVIOContext *pb = e->fmt->pb;
+            int io = pb != NULL && pb->error < 0 && pb->error != AVERROR_EOF ? pb->error : 0;
+            bool end = io == 0 && (err == AVERROR_EOF || avio_feof(pb));
+            if (!end && io == 0 && ++errors < READ_ERRORS_MAX)
                 continue;
             pthread_mutex_lock(&e->lock);
-            if (serial == e->serial) {
-                if (e->video_index >= 0)
-                    queue_put(&e->vq, PKT_EOF, NULL, serial, 0, audio);
-                if (audio >= 0)
-                    queue_put(&e->aq, PKT_EOF, NULL, serial, 0, audio);
-                e->read_eof = true;
-            }
+            if (!end)
+                stop_early(e, serial, read_failure(io < 0 ? io : err), NULL, io < 0 ? io : err);
+            reader_end(e, serial, audio);
             pthread_mutex_unlock(&e->lock);
             eof = true;
             continue;
         }
         errors = 0;
+        packets++;
         int index = pkt->stream_index;
         if (index == e->video_index || index == audio) {
-            AVPacket *copy = av_packet_alloc();
+            AVPacket *copy = fault && e->opt.fault == FAULT_MEMORY ? NULL : av_packet_alloc();
+            pthread_mutex_lock(&e->lock);
             if (copy == NULL) {
                 av_packet_unref(pkt);
-                continue;
+                stop_early(e, serial, STOP_MEMORY, NULL, AVERROR(ENOMEM));
+            } else {
+                av_packet_move_ref(copy, pkt);
+                if (serial != e->serial)
+                    av_packet_free(&copy);
+                else if (!queue_put(index == e->video_index ? &e->vq : &e->aq, PKT_DATA, copy,
+                                    serial, 0, audio))
+                    stop_early(e, serial, STOP_MEMORY, NULL, AVERROR(ENOMEM));
             }
-            av_packet_move_ref(copy, pkt);
-            pthread_mutex_lock(&e->lock);
-            if (serial == e->serial)
-                queue_put(index == e->video_index ? &e->vq : &e->aq, PKT_DATA, copy, serial, 0,
-                          audio);
-            else
-                av_packet_free(&copy);
             pthread_mutex_unlock(&e->lock);
         } else if (index == rs.sdec_index && rs.sdec != NULL) {
             AVSubtitle sub;
@@ -497,24 +604,32 @@ static bool put_picture(struct engine *e, AVFrame *frame, double pts, double dur
 
 /* Every picture the decoder has ready. */
 static void receive_pictures(struct engine *e, AVCodecContext *dec, int serial, double target,
-                             double *last_pts)
+                             double *last_pts, int *failing)
 {
     AVRational tb = e->fmt->streams[e->video_index]->time_base;
     for (;;) {
         AVFrame *frame = av_frame_alloc();
-        if (frame == NULL)
+        if (frame == NULL) {
+            pthread_mutex_lock(&e->lock);
+            stop_early(e, serial, STOP_MEMORY, "video", AVERROR(ENOMEM));
+            pthread_mutex_unlock(&e->lock);
             return;
+        }
         int err = avcodec_receive_frame(dec, frame);
         if (err < 0) {
             av_frame_free(&frame);
             if (err != AVERROR(EAGAIN) && err != AVERROR_EOF) {
                 pthread_mutex_lock(&e->lock);
-                e->decode_errors++;
+                decoder_failed(e, serial, failing, "video", err);
+                bool stop = e->stop != STOP_NONE;
                 pthread_mutex_unlock(&e->lock);
+                if (stop)
+                    return;
                 continue;                           /* a damaged picture: the next */
             }
             return;
         }
+        *failing = 0;
         double duration = frame->duration > 0 ? frame->duration * av_q2d(tb)
                                               : e->frame_duration;
         double pts = ts_seconds(frame->best_effort_timestamp, tb);
@@ -536,7 +651,8 @@ static void *video_main(void *arg)
 {
     struct engine *e = arg;
     AVCodecContext *dec = e->vdec;
-    int serial = -1;
+    int serial = -1, failing = 0;
+    long packets = 0;                               /* for the self-test's fault */
     double target = 0, last_pts = NAN;
     for (;;) {
         struct pkt_node *n = queue_get(e, &e->vq);
@@ -547,6 +663,7 @@ static void *video_main(void *arg)
             serial = n->serial;
             target = n->target;
             last_pts = NAN;
+            failing = 0;
             node_free(n);
             continue;
         }
@@ -556,7 +673,7 @@ static void *video_main(void *arg)
         }
         if (n->kind == PKT_EOF) {
             avcodec_send_packet(dec, NULL);
-            receive_pictures(e, dec, serial, target, &last_pts);
+            receive_pictures(e, dec, serial, target, &last_pts, &failing);
             pthread_mutex_lock(&e->lock);
             if (serial == e->serial)
                 e->video_eof = true;
@@ -564,10 +681,11 @@ static void *video_main(void *arg)
             node_free(n);
             continue;
         }
+        bool fault = e->opt.fault == FAULT_DECODE && packets++ >= e->opt.fault_after;
         for (;;) {
-            int err = avcodec_send_packet(dec, n->pkt);
+            int err = fault ? AVERROR_INVALIDDATA : avcodec_send_packet(dec, n->pkt);
             if (err == AVERROR(EAGAIN)) {
-                receive_pictures(e, dec, serial, target, &last_pts);
+                receive_pictures(e, dec, serial, target, &last_pts, &failing);
                 pthread_mutex_lock(&e->lock);
                 bool stale = e->abort || serial != e->serial;
                 pthread_mutex_unlock(&e->lock);
@@ -577,12 +695,12 @@ static void *video_main(void *arg)
             }
             if (err < 0) {
                 pthread_mutex_lock(&e->lock);
-                e->decode_errors++;
+                decoder_failed(e, serial, &failing, "video", err);
                 pthread_mutex_unlock(&e->lock);
             }
             break;
         }
-        receive_pictures(e, dec, serial, target, &last_pts);
+        receive_pictures(e, dec, serial, target, &last_pts, &failing);
         node_free(n);
     }
     return NULL;
@@ -601,6 +719,8 @@ struct sound_state {
     int               serial;
     double            target;
     double            next_pts;             /* where the next sample is (NAN: unknown) */
+    int               failing;              /* packets failed in a row                 */
+    long              packets;              /* decoded: for the self-test's fault      */
 };
 
 /* Write `frames` frames of s16 stereo to the stream; false when a seek
@@ -708,10 +828,14 @@ static void receive_sound(struct engine *e, struct sound_state *ss, AVFrame *fra
             return;
         if (err < 0) {
             pthread_mutex_lock(&e->lock);
-            e->decode_errors++;
+            decoder_failed(e, ss->serial, &ss->failing, "sound", err);
+            bool stop = e->stop != STOP_NONE;
             pthread_mutex_unlock(&e->lock);
+            if (stop)
+                return;
             continue;
         }
+        ss->failing = 0;
         sound_frame(e, ss, frame);
         av_frame_unref(frame);
         pthread_mutex_lock(&e->lock);
@@ -727,7 +851,7 @@ static void *audio_main(void *arg)
     struct engine *e = arg;
     struct sound_state ss = { .index = -1, .serial = -1, .next_pts = NAN };
     AVFrame *frame = av_frame_alloc();
-    while (frame != NULL) {
+    for (;;) {
         struct pkt_node *n = queue_get(e, &e->aq);
         if (n == NULL)
             break;
@@ -757,6 +881,7 @@ static void *audio_main(void *arg)
             ss.serial = n->serial;
             ss.target = n->target;
             ss.next_pts = NAN;
+            ss.failing = 0;
             pthread_mutex_lock(&e->lock);
             if (ss.serial == e->serial) {
                 e->base_frames = written;
@@ -771,6 +896,16 @@ static void *audio_main(void *arg)
             node_free(n);
             continue;
         }
+        if (frame == NULL && (frame = av_frame_alloc()) == NULL) {
+            /* No memory to decode into: it stops (and the end is here). */
+            pthread_mutex_lock(&e->lock);
+            stop_early(e, ss.serial, STOP_MEMORY, "sound", AVERROR(ENOMEM));
+            if (n->kind == PKT_EOF && ss.serial == e->serial)
+                e->audio_eof = true;
+            pthread_mutex_unlock(&e->lock);
+            node_free(n);
+            continue;
+        }
         if (n->kind == PKT_EOF) {
             avcodec_send_packet(ss.dec, NULL);
             receive_sound(e, &ss, frame);
@@ -781,15 +916,16 @@ static void *audio_main(void *arg)
             node_free(n);
             continue;
         }
+        bool fault = e->opt.fault == FAULT_DECODE && ss.packets++ >= e->opt.fault_after;
         for (;;) {
-            int err = avcodec_send_packet(ss.dec, n->pkt);
+            int err = fault ? AVERROR_INVALIDDATA : avcodec_send_packet(ss.dec, n->pkt);
             if (err == AVERROR(EAGAIN)) {
                 receive_sound(e, &ss, frame);
                 continue;
             }
             if (err < 0) {
                 pthread_mutex_lock(&e->lock);
-                e->decode_errors++;
+                decoder_failed(e, ss.serial, &ss.failing, "sound", err);
                 pthread_mutex_unlock(&e->lock);
             }
             break;
@@ -953,6 +1089,7 @@ static void request_seek(struct engine *e, double absolute, int audio, int sub)
     pthread_mutex_lock(&e->lock);
     e->seek_pending = true;
     e->seek_requests++;
+    e->stop = STOP_NONE;                            /* the seek tries again */
     e->seek_target = absolute;
     e->seek_audio = audio;
     e->seek_sub = sub;

@@ -29,9 +29,15 @@
  *      the pixel it drew confirmed by Kovalen's screen probe) and the
  *      benchmark once through (video --bench bench.mp4 0). Without a
  *      desktop those two are skipped and say so.
+ *   7. (run before 6) stopping before the end: a WAV tone it writes
+ *      itself, played to its end (no reason given), then with a read
+ *      error, a failed allocation and a decoder failing on every packet
+ *      made on purpose (engine_options.fault): each ends with its reason
+ *      and the sentence for the window, and a seek clears it; with clips,
+ *      the same on a clip with a picture.
  * Prints "video selftest: all checks passed", exit 0; else what failed,
- * exit 1. Without clips (no ffmpeg on the build machine) only 1 and the
- * command line run. This is app.conf's selftest line: Kovalen's app test
+ * exit 1. Without clips (no ffmpeg on the build machine) only 1, 7 (the
+ * tone) and the command line run. This is app.conf's selftest line: Kovalen's app test
  * runner runs it installed, on its desktop (Kovalen's docs/APPS-SDK.md).
  *
  * --bench FILE [SECONDS] [--scaler NAME] [--window]: see main.c.
@@ -465,6 +471,139 @@ static void check_damaged(const char *dir)
            files, refused, pictures);
 }
 
+/* ------------------------------------------------ 7. stopping before the end */
+
+#define TONE_PATH   TMP_DIR "/tone.wav"
+#define TONE_RATE   8000
+#define TONE_S      30
+#define FAULT_AFTER 10                  /* packets read well before the fault */
+
+static void put_le(uint8_t *p, uint32_t v, int bytes)
+{
+    for (int i = 0; i < bytes; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+/* TONE_S seconds of a quiet 8 kHz mono 16-bit tone as a WAV file: a file
+ * to play without the test disk's clips (the wav reader and its PCM
+ * decoder are always in the player). */
+static bool write_tone(const char *path)
+{
+    uint32_t data = TONE_RATE * TONE_S * 2;
+    uint8_t head[44] = "RIFF....WAVEfmt ";
+    put_le(head + 4, 36 + data, 4);
+    put_le(head + 16, 16, 4);                       /* the fmt chunk's size */
+    put_le(head + 20, 1, 2);                        /* PCM */
+    put_le(head + 22, 1, 2);                        /* one channel */
+    put_le(head + 24, TONE_RATE, 4);
+    put_le(head + 28, TONE_RATE * 2, 4);            /* bytes a second */
+    put_le(head + 32, 2, 2);                        /* bytes a frame */
+    put_le(head + 34, 16, 2);                       /* bits a sample */
+    memcpy(head + 36, "data", 4);
+    put_le(head + 40, data, 4);
+    FILE *f = fopen(path, "wb");
+    if (f == NULL)
+        return false;
+    bool ok = fwrite(head, 1, sizeof head, f) == sizeof head;
+    for (uint32_t i = 0; ok && i < data / 2; i++) {
+        uint8_t sample[2];
+        put_le(sample, (uint16_t)(int16_t)(1000 * sin(i * 2 * M_PI * 440 / TONE_RATE)), 2);
+        ok = fwrite(sample, 1, 2, f) == 2;
+    }
+    return fclose(f) == 0 && ok;
+}
+
+struct stop_result {
+    bool             opened, ended, cleared;
+    enum engine_stop stop;
+    char             why[200];
+};
+
+/* `path` played as fast as it decodes, with `fault` made after `after`
+ * packets, until all of it is read and decoded (or the limit). Then a
+ * seek: does it clear the reason? */
+static void play_with_fault(const char *path, enum engine_fault fault, long after,
+                            struct stop_result *r)
+{
+    memset(r, 0, sizeof *r);
+    struct engine e;
+    struct engine_options opt = { .fast = true, .fault = fault, .fault_after = after };
+    if (engine_open(&e, path, &opt, false, r->why, sizeof r->why) < 0)
+        return;
+    r->opened = true;
+    struct picture cur = { 0 };
+    double limit = seconds_now() + WAIT_LIMIT_MS / 1000.0;
+    while (!r->ended && seconds_now() < limit) {
+        if (engine_take(&e, &cur))
+            continue;
+        pthread_mutex_lock(&e.lock);
+        r->ended = e.read_eof && (e.video_index < 0 || (e.video_eof && e.picture_count == 0)) &&
+                   (e.audio_index < 0 || e.audio_eof);
+        pthread_mutex_unlock(&e.lock);
+        if (!r->ended)
+            nap_ms(2);
+    }
+    r->ended = r->ended && engine_ended(&e);
+    r->stop = engine_stopped(&e, r->why, sizeof r->why);
+    engine_seek(&e, 0);
+    r->cleared = engine_stopped(&e, NULL, 0) == STOP_NONE;
+    picture_release(&cur);
+    engine_close(&e);
+}
+
+/* One fault: it ends, stopped for `expect`, with a sentence saying so. */
+static void check_fault(const char *path, const char *name, enum engine_fault fault, long after,
+                        enum engine_stop expect, const char *words)
+{
+    static const char *const names[] = { "none", "memory", "read", "damaged", "decode" };
+    struct stop_result r;
+    play_with_fault(path, fault, after, &r);
+    int before = failures;
+    CHECK(r.opened, "%s opens: %s", name, r.why);
+    if (!r.opened)
+        return;
+    CHECK(r.ended, "%s (fault %d): it ends", name, (int)fault);
+    CHECK(r.stop == expect, "%s (fault %d): stopped for %s, not %s", name, (int)fault,
+          names[r.stop], names[expect]);
+    CHECK(strstr(r.why, words) != NULL, "%s (fault %d): \"%s\" says \"%s\"", name, (int)fault,
+          r.why, words);
+    CHECK(r.cleared, "%s (fault %d): a seek clears the reason", name, (int)fault);
+    printf("%s %s, %s: %s\n", failures == before ? "ok  " : "FAIL", name,
+           expect == STOP_NONE ? "played to its end" : names[expect],
+           r.why[0] ? r.why : "(no reason: the real end)");
+}
+
+/* A read error, an allocation that fails and a decoder failing on every
+ * packet each stop the film with the reason; the real end gives none. */
+static void check_stops(const char *av, bool clips)
+{
+    mkdir(TMP_DIR, 0755);
+    bool ok = write_tone(TONE_PATH);
+    CHECK(ok, "wrote " TONE_PATH);
+    if (ok) {
+        check_fault(TONE_PATH, "tone.wav", FAULT_NONE, 0, STOP_NONE, "");
+        check_fault(TONE_PATH, "tone.wav", FAULT_READ, FAULT_AFTER, STOP_READ,
+                    "the disk could not be read");
+        check_fault(TONE_PATH, "tone.wav", FAULT_MEMORY, FAULT_AFTER, STOP_MEMORY,
+                    "ran out of memory");
+        check_fault(TONE_PATH, "tone.wav", FAULT_DECODE, FAULT_AFTER, STOP_DECODE,
+                    "the sound could not be decoded");
+    }
+    remove(TONE_PATH);
+    rmdir(TMP_DIR);
+    if (!clips)
+        return;
+    /* With a picture too: its reader and its decoder. */
+    char clip[1024];
+    snprintf(clip, sizeof clip, "%s/h264-aac-movtext.mp4", av);
+    check_fault(clip, "h264-aac-movtext.mp4", FAULT_READ, FAULT_AFTER, STOP_READ,
+                "the disk could not be read");
+    check_fault(clip, "h264-aac-movtext.mp4", FAULT_MEMORY, FAULT_AFTER, STOP_MEMORY,
+                "ran out of memory");
+    check_fault(clip, "h264-aac-movtext.mp4", FAULT_DECODE, 0, STOP_DECODE,
+                "could not be decoded");
+}
+
 /* ------------------------------------------------- the player as a whole */
 
 /* argv run as a child (the program itself), at most ms; its exit code,
@@ -560,6 +699,8 @@ int video_selftest(int argc, char **argv)
         check_external_srt(av);
         check_damaged(bad);
     }
+    check_stops(av, list != NULL);
+    fflush(stdout);
     check_as_a_whole(av, list != NULL);
     if (failures != 0) {
         printf("video selftest: %d checks FAILED\n", failures);

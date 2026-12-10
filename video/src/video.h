@@ -123,6 +123,21 @@ struct track {
 #define SUB_OFF       (-1)
 #define SUB_EXTERNAL  (-2)
 
+/* Why a file stopped before its end (engine_stopped). */
+enum engine_stop {
+    STOP_NONE,                          /* it played to its end (or plays on)        */
+    STOP_MEMORY,                        /* an allocation failed                      */
+    STOP_READ,                          /* the disk could not be read                */
+    STOP_DAMAGED,                       /* the file could not be read here: damaged  */
+    STOP_DECODE,                        /* the decoder failed on everything it got   */
+};
+
+/* A failure made on purpose, for the self-test: after `fault_after`
+ * packets read, every read fails (FAULT_READ), a packet can't be
+ * allocated (FAULT_MEMORY), or every packet fails to decode
+ * (FAULT_DECODE). */
+enum engine_fault { FAULT_NONE, FAULT_READ, FAULT_MEMORY, FAULT_DECODE };
+
 struct engine_options {
     bool     fast;                      /* no clock and no sound: every picture as
                                            soon as it is decoded (bench, tests)    */
@@ -130,6 +145,8 @@ struct engine_options {
     bool     bitexact;                  /* the decoders' bit-exact mode (tests)     */
     unsigned volume;                    /* 0..100                                   */
     bool     muted;
+    enum engine_fault fault;            /* the self-test only                       */
+    long     fault_after;
 };
 
 struct engine {
@@ -177,6 +194,10 @@ struct engine {
     bool             read_eof, video_eof, audio_eof;
     bool             seek_failed;       /* the last seek didn't work                */
     long             decoded, dropped, decode_errors;
+    /* Why it stopped early (STOP_NONE: it didn't), and a sentence for the
+     * person; cleared by a seek, which tries again. */
+    enum engine_stop stop;
+    char             stop_text[200];
     /* The sound clock's base: media time base_pts is the stream's frame
      * base_frames (the frames written when the seek flushed). */
     bool             base_valid;
@@ -222,6 +243,10 @@ void engine_choose_subtitle(struct engine *e, int choice);
 size_t engine_subtitle(struct engine *e, double t, char *out, size_t size);
 /* Everything played: the last picture taken and the sound heard. */
 bool engine_ended(struct engine *e);
+/* Why the file stopped before its end, with the sentence for the person
+ * in `why` (STOP_NONE: it didn't - the end, if it ended, was the real
+ * one). */
+enum engine_stop engine_stopped(struct engine *e, char *why, size_t size);
 /* Read the clock's state (seeking, waiting for the first sound). */
 bool engine_waiting(struct engine *e);
 const char *engine_sub_label(struct engine *e);

@@ -11,7 +11,9 @@
  *                          a second, its pictures in order, seeking,
  *                          subtitles (the file's tracks and an .srt beside
  *                          it), the damaged clips (/disk/Kovalen/avbad)
- *                          ending by themselves - then, as child
+ *                          ending by themselves, a read error, a failed
+ *                          allocation and a failing decoder each
+ *                          stopping it with its reason - then, as child
  *                          processes, its command line, the window check
  *                          and the benchmark on the desktop (skipped
  *                          without one); exit code 0 when all pass
@@ -43,7 +45,10 @@
  * bars). Moving the mouse shows the controls at the bottom - play/pause,
  * the seek bar (click or drag), the time, mute and volume, full screen -
  * and they hide after 2 s while playing. Double-click the picture for
- * full screen.
+ * full screen. When a film stops before its end - the disk can't be
+ * read, the file is damaged past what FFmpeg skips, the memory ran out,
+ * the decoder fails on everything - it says so at the top left until it
+ * plays again (and its place is remembered, as when it is closed).
  *
  * KEYS
  *   Space play/pause           Left/Right 5 s back/on   Shift+Left/Right 60 s
@@ -135,6 +140,7 @@ static struct {
     struct picture    cur;
     struct scaler     scaler;
     bool              paused, ended;
+    char              stopped[200];                 /* why it ended early: shown */
     unsigned          volume;
     bool              muted;
 
@@ -235,7 +241,9 @@ static void remember_position(void)
     if (!app.loaded || app.prefs == NULL || app.test)
         return;
     double at = engine_position(&app.engine), length = app.engine.duration;
-    bool keep = !app.ended && at >= RESUME_MIN_S && (length <= 0 || at < length - RESUME_MIN_S);
+    /* Stopped early: kept, to come back to (the disk may read again). */
+    bool keep = (!app.ended || app.stopped[0]) && at >= RESUME_MIN_S &&
+                (length <= 0 || at < length - RESUME_MIN_S);
     const char *files[RESUME_MAX], *positions[RESUME_MAX];
     size_t n = settings_get_list(app.prefs, "resume", "files", files, RESUME_MAX);
     size_t m = settings_get_list(app.prefs, "resume", "positions", positions, RESUME_MAX);
@@ -303,6 +311,7 @@ static void open_file(const char *path)
     app.ended = false;
     app.paused = false;
     app.warned_bitmap = false;
+    app.stopped[0] = '\0';
     struct engine_options opt = { .volume = app.volume, .muted = app.muted };
     char why[256];
     if (engine_open(&app.engine, path, &opt, false, why, sizeof why) < 0) {
@@ -543,6 +552,25 @@ static void draw_dialog(struct gfx_surface *s, const struct layout *l)
     look_button(s, l->dialog_open, "Open", LOOK_BUTTON_PRIMARY, flags_of(HIT_DIALOG_OPEN));
 }
 
+/* Why the film stopped before its end: at the top left, until it plays
+ * again (Space starts it over, a seek tries from there). */
+static void draw_stopped(struct gfx_surface *s)
+{
+    const struct gfx_font *f = look_font(LOOK_FONT_NORMAL);
+    const char *hint = "Space: from the start; arrows or the bar: try another place.";
+    int32_t tw = gfx_text_width(f, app.stopped);
+    int32_t hw = gfx_text_width(f, hint);
+    if (hw > tw)
+        tw = hw;
+    if (tw > s->width - 56)
+        tw = s->width - 56;
+    int32_t line = f->line_height;
+    struct gfx_rect r = gfx_rect_make(16, 16, tw + 24, 2 * line + 20);
+    gfx_fill_round_rect(s, r, 8, gfx_rgba(0x10, 0x10, 0x10, 0xE0));
+    gfx_draw_text_fit(s, f, r.x + 12, r.y + 8, app.stopped, tw, LOOK_DANGER);
+    gfx_draw_text_fit(s, f, r.x + 12, r.y + 12 + line, hint, tw, LOOK_TEXT_2);
+}
+
 static void draw_osd(struct gfx_surface *s)
 {
     const struct gfx_font *f = look_font(LOOK_FONT_NORMAL);
@@ -604,6 +632,8 @@ static void draw(uint64_t at_ns)
     }
     if (app.osd_until > now_ms())
         draw_osd(s);
+    else if (app.loaded && app.ended && app.stopped[0])
+        draw_stopped(s);
     if (app.dialog)
         draw_dialog(s, &l);
 }
@@ -862,11 +892,17 @@ static void tick(void)
 {
     if (app.loaded) {
         struct engine *e = &app.engine;
+        if (!app.ended && app.stopped[0]) {
+            app.stopped[0] = '\0';                  /* playing again (a seek, Space) */
+            invalidate();
+        }
         if (!app.paused && !app.ended) {
             if (engine_pick(e, engine_clock(e, uptime_ns()), &app.cur))
                 invalidate();
             if (engine_ended(e)) {
+                /* The end - or a stop before it, which says why. */
                 app.ended = true;
+                engine_stopped(e, app.stopped, sizeof app.stopped);
                 engine_pause(e, true);
                 remember_position();
                 invalidate();
