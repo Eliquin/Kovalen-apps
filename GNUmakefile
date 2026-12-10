@@ -6,6 +6,7 @@
 #   make video            build/video.kapp (and build/video/, its folder)
 #   make test-video       the player's kernel test in QEMU on Kovalen,
 #                         with build/video.kapp installed the owner's way
+#   make snake            build/snake.kapp; make test-snake tests it the same way
 #   make all              every app's .kapp
 #   make clean            build/
 #
@@ -23,7 +24,7 @@
 # =============================================================================
 KOVALEN ?= kovalen
 KOVALEN := $(abspath $(KOVALEN))
-APPS    := video
+APPS    := video snake
 BUILD   := build
 HERE    := $(abspath .)
 
