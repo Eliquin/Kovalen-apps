@@ -1,0 +1,3 @@
+[submodule "kovalen"]
+	path = kovalen
+	url = https://github.com/Eliquin/Kovalen.git

@@ -1,0 +1,38 @@
+FFmpeg's libraries in the Video Player: their licence and where their source is
+
+The Video Player (this app, "video") is linked statically with five
+libraries of FFmpeg @FFMPEG_VERSION@ - libavformat, libavcodec, libswscale,
+libswresample and libavutil - and with dav1d @DAV1D_VERSION@ (its notice is
+dav1d.txt, next to this file). FFmpeg is free software under the GNU
+Lesser General Public License, version 2.1 or later: the licence's text is
+in ffmpeg-LICENSE.md and ffmpeg-COPYING.LGPLv2.1, next to this file.
+FFmpeg's optional GPL and "nonfree" parts are not built (its configure
+said "License: LGPL version 2.1 or later"). musl's notice is musl.txt.
+
+THE EXACT SOURCE
+  FFmpeg @FFMPEG_VERSION@'s release tarball,
+      https://ffmpeg.org/releases/ffmpeg-@FFMPEG_VERSION@.tar.xz
+  SHA-256 @FFMPEG_SHA256@ (signed by FFmpeg's release key; Kovalen's
+  tools/fetch_ffmpeg.sh fetches and checks it), and dav1d's,
+      https://downloads.videolan.org/pub/videolan/dav1d/@DAV1D_VERSION@/dav1d-@DAV1D_VERSION@.tar.xz
+  SHA-256 @DAV1D_SHA256@ (Kovalen's tools/fetch_dav1d.sh).
+
+BUILT UNCHANGED
+  No file of FFmpeg's or dav1d's source is changed. They are built by
+  their own configure/Makefile and meson with Kovalen's musl as the C
+  library, by Kovalen's `make app-sdk` (Kovalen commit
+  @KOVALEN_COMMIT@); user/musl/ffmpeg.mk in Kovalen's repository gives
+  every option. The player itself is MIT licence: video/ in the
+  Kovalen-apps repository, with Kovalen's window, drawing and sound
+  libraries (libkovalen-musl.a, built from Kovalen's user/).
+
+RELINKING (the LGPL's section 6)
+  The two repositories hold everything needed to build the player again -
+  its source, the build rules, and the scripts that fetch the exact FFmpeg
+  and dav1d sources above - so it can be rebuilt and relinked with a
+  changed or newer FFmpeg: in Kovalen-apps, `make video` (it runs
+  Kovalen's `make app-sdk` first); then change the source in Kovalen's
+  build/musl/ffmpeg-src, run `make -C build/musl/ffmpeg-obj install`
+  there, and run `make video` again in Kovalen-apps (the player is linked
+  against the installed libraries in Kovalen's build/musl/av/lib;
+  video/video.mk has the exact command).

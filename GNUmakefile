@@ -1,0 +1,57 @@
+# =============================================================================
+# Kovalen-apps - apps for Kovalen, each in its own folder, each going out
+# as one .kapp that the owner installs with `install FILE.kapp` (or Files
+# -> Install). A change to an app alone needs no new Kovalen image.
+#
+#   make video            build/video.kapp (and build/video/, its folder)
+#   make test-video       the player's kernel test in QEMU on Kovalen,
+#                         with build/video.kapp installed the owner's way
+#   make all              every app's .kapp
+#   make clean            build/
+#
+# KOVALEN is the Kovalen checkout the apps are built against: the
+# submodule `kovalen` by default (git submodule update --init), or any
+# other checkout, e.g. `make video KOVALEN=../kovalen`. Its `make app-sdk`
+# (docs/APPS-SDK.md there) builds musl, the bridge and FFmpeg and writes
+# build/app-sdk.mk, which is included here: every path in it is absolute.
+# Its limine/, shim/ and external/ are what that checkout's own README
+# asks for; the SDK fetches what it needs into external/ with checksums.
+#
+# An app is FOLDER/ with FOLDER.mk (its rules, included below), app.conf,
+# src/ and tests/ (kernel tests, compiled into Kovalen's test kernel with
+# EXTRA_KTESTS). Adding an app: a new folder and its line in APPS.
+# =============================================================================
+KOVALEN ?= kovalen
+KOVALEN := $(abspath $(KOVALEN))
+APPS    := video
+BUILD   := build
+HERE    := $(abspath .)
+
+.PHONY: all clean sdk $(APPS) $(addprefix test-,$(APPS))
+all: $(APPS)
+
+# Kovalen's SDK: made (or brought up to date) before anything else, then
+# read. `make` restarts itself once the file has been made.
+SDK_MK := $(KOVALEN)/build/app-sdk.mk
+sdk:
+	@test -f $(KOVALEN)/GNUmakefile || { echo "No Kovalen checkout at $(KOVALEN): git submodule update --init, or KOVALEN=PATH"; exit 1; }
+	@$(MAKE) --no-print-directory -C $(KOVALEN) app-sdk
+ifeq ($(filter clean,$(MAKECMDGOALS)),)
+$(SDK_MK): sdk
+	@:
+include $(SDK_MK)
+endif
+
+# Run one app's kernel test (its tests/*.c) on Kovalen's test kernel, its
+# .kapp on the host disk (Kovalen's tests/run-tests.sh: TEST_KAPPS).
+# test-run,APP,KTEST-NAME
+define test-run
+	$(MAKE) --no-print-directory -C $(KOVALEN) test-one KTEST=$(2) \
+	    EXTRA_KTESTS="$(abspath $(wildcard $(1)/tests/*.c))" \
+	    TEST_KAPPS="$(HERE)/$(BUILD)/$(1).kapp"
+endef
+
+include $(foreach a,$(APPS),$(a)/$(a).mk)
+
+clean:
+	find $(BUILD) -delete 2>/dev/null || true
