@@ -17,6 +17,7 @@ drag-and-drop find it exactly as they find a system program.
 | `tetris/` | Tetris | Falling blocks in the Terminal: arrows or WASD to move, Up/W to rotate, Space to drop, P to pause, Q to quit |
 | `breakout/` | Breakout | Break the bricks in the Terminal: arrows or A/D to move, Space to launch, P to pause, Q to quit; ten levels |
 | `kovi/` | Kovi's Quest | An original platform adventure in a window: run, jump and stomp through four worlds with power-ups; Ctrl+1..7 cheats (Ctrl+1 god mode) |
+| `chomp/` | Chomp | A maze chase in the Terminal: arrows or WASD to steer, eat the dots, power pellets let you eat the ghosts; P to pause, Q to quit |
 
 ## Building
 
