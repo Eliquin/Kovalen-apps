@@ -14,6 +14,7 @@ drag-and-drop find it exactly as they find a system program.
 | `video/` | Video Player | Films and series (MKV, MP4, AVI, WebM...) with subtitles, built on FFmpeg and dav1d |
 | `snake/` | Snake        | The snake game in the Terminal: arrows or WASD to steer, P to pause, Q to quit |
 | `invaders/` | Space Invaders | Shoot the descending aliens in the Terminal: arrows or A/D to move, Space to fire, P to pause, Q to quit |
+| `tetris/` | Tetris | Falling blocks in the Terminal: arrows or WASD to move, Up/W to rotate, Space to drop, P to pause, Q to quit |
 
 ## Building
 

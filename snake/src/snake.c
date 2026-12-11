@@ -184,9 +184,10 @@ static void restore_terminal(void)
     if (raw) {
         tcsetattr(0, TCSAFLUSH, &saved);
         raw = false;
+        /* Only once: atexit calls this again after the goodbye line. */
+        printf(RESET "\x1b[2J\x1b[1;1H");
+        fflush(stdout);
     }
-    printf(RESET "\x1b[2J\x1b[1;1H");
-    fflush(stdout);
 }
 
 static void on_signal(int sig)
