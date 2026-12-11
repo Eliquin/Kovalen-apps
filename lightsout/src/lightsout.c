@@ -333,7 +333,7 @@ static int menu_lines(const struct menu *m, char lines[][96], int max)
             snprintf(label, sizeof label, "%d x %d", preset_w[i], preset_h[i]);
         else
             snprintf(label, sizeof label, "Custom...");
-        LINE("  %s%d  %s%s", on ? "\x1b[7m> " : "  ", i + 1, label, on ? " \x1b[0m" : "");
+        LINE("  %s%d  %s%s", on ? "\x1b[1;96m> " : "  ", i + 1, label, on ? " \x1b[0m" : "");
     }
     LINE("%s", "");
     if (m->mode == MENU_WIDTH)
@@ -361,8 +361,10 @@ static const char *const colour_code[C_COUNT] = {
     [C_NONE] = "\x1b[0m",
     [C_OFF] = "\x1b[0;90m",             /* dim dots for off */
     [C_ON] = "\x1b[0;1;93m",            /* bright yellow for on */
-    [C_CURSOR_OFF] = "\x1b[0;7;90m",    /* reverse video, dim */
-    [C_CURSOR_ON] = "\x1b[0;7;1;93m",   /* reverse video, bright */
+    /* The cursor: a colour of its own and brackets, not reverse video
+     * (Kovalen's Terminal draws foreground colours only). */
+    [C_CURSOR_OFF] = "\x1b[0;36m",      /* cyan */
+    [C_CURSOR_ON] = "\x1b[0;1;96m",     /* bright cyan */
 };
 
 struct cell {
@@ -392,6 +394,19 @@ static void build_frame(const struct game *g, const struct layout *l)
             for (int dy = 0; dy < l->cell_h; dy++)
                 for (int dx = 0; dx < l->cell_w; dx++)
                     screen[light_sy(l, y) + dy][light_sx(l, x) + dx] = c;
+            if (cur) {
+                /* Brackets round the cursor's light: in the gaps beside
+                 * it when the light is one character wide. */
+                int left = light_sx(l, x), right = left + l->cell_w - 1;
+                if (l->cell_w == 1) {
+                    left--;
+                    right++;
+                }
+                for (int dy = 0; dy < l->cell_h; dy++) {
+                    screen[light_sy(l, y) + dy][left] = (struct cell){ '[', c.colour };
+                    screen[light_sy(l, y) + dy][right] = (struct cell){ ']', c.colour };
+                }
+            }
         }
 }
 
@@ -865,22 +880,41 @@ static int selftest(void)
     g.cy = 1;
     build_frame(&g, &l);
     {
-        bool whole = true;
+        bool whole;
+        struct cell first = screen[light_sy(&l, 1)][light_sx(&l, 3)];
+        struct cell last = screen[light_sy(&l, 1)][light_sx(&l, 3) + l.cell_w - 1];
+        whole = true;
         for (int dy = 0; dy < l.cell_h; dy++)
-            for (int dx = 0; dx < l.cell_w; dx++) {
+            for (int dx = 1; dx < l.cell_w - 1; dx++) {
                 struct cell c = screen[light_sy(&l, 1) + dy][light_sx(&l, 3) + dx];
                 whole &= c.ch == '#' && c.colour == C_CURSOR_ON;
             }
-        CHECK(whole, "a lit cell under the cursor is drawn as a block of '#' in the cursor colour");
+        CHECK(whole && first.ch == '[' && last.ch == ']',
+              "a lit cell under the cursor is drawn [###] in the cursor colour");
     }
     g.cx = 0;
     g.cy = 0;
     build_frame(&g, &l);
     CHECK(screen[light_sy(&l, 1)][light_sx(&l, 3)].colour == C_ON,
           "and '#' with the plain on colour when not under the cursor");
-    CHECK(screen[light_sy(&l, 0)][light_sx(&l, 0)].ch == '.' &&
-              screen[light_sy(&l, 0)][light_sx(&l, 0) + l.cell_w].ch == ' ',
-          "an off cell is drawn '.', with a gap beside it");
+    CHECK(screen[light_sy(&l, 0)][light_sx(&l, 1)].ch == '.' &&
+              screen[light_sy(&l, 0)][light_sx(&l, 1) + l.cell_w].ch == ' ' &&
+              screen[light_sy(&l, 0)][light_sx(&l, 0)].ch == '[',
+          "an off cell is drawn '.', with a gap beside it (and the cursor's at 0,0)");
+
+    /* one-character lights: the brackets sit in the gaps beside */
+    {
+        struct layout small = { 1, 1, 0, 0 };
+        new_puzzle(&g, 5, 5, 6);
+        memset(g.light, 0, sizeof g.light);
+        g.cx = 2;
+        g.cy = 2;
+        build_frame(&g, &small);
+        int sx = light_sx(&small, 2), sy = light_sy(&small, 2);
+        CHECK(screen[sy][sx - 1].ch == '[' && screen[sy][sx].ch == '.' &&
+                  screen[sy][sx + 1].ch == ']' && screen[sy][sx].colour == C_CURSOR_OFF,
+              "with one-character lights the cursor is [.] using the gaps");
+    }
 
     /* every line fits */
     {
@@ -897,6 +931,8 @@ static int selftest(void)
         struct menu mm;
         menu_init(&mm);
         int n = menu_lines(&mm, lines, 20);
+        for (int i = 0; i < n; i++)
+            ok &= strstr(lines[i], "[7m") == NULL;  /* no reverse video: Kovalen ignores it */
         ok &= n <= NEED_ROWS;
         for (int i = 0; i < n; i++)
             ok &= visible_len(lines[i]) <= NEED_COLS;
