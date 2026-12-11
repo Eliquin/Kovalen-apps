@@ -21,6 +21,7 @@ drag-and-drop find it exactly as they find a system program.
 | `lightsout/` | Lights Out | The light-flipping puzzle in the Terminal: pick 3x3, 3x4, 4x4, 5x5 or your own size (up to 10x10), then arrows or WASD to move, Space to press, N new puzzle, M menu, Q quit |
 | `g2048/` | 2048 | The sliding-tile puzzle in the Terminal: arrows or WASD to slide, equal tiles merge; R to restart, Q to quit |
 | `tankfort/` | Tank Fort | An original tank battle in a window: guard the beacon against twenty tanks a stage over eight stages, with brick, steel, water, forest, ice and power-ups; Ctrl+1..6 cheats (Ctrl+1 god mode) |
+| `rally/` | Paddle Rally | A two-paddle ball game in the Terminal: one player against the computer (easy, medium, hard) or two players on one keyboard, first to eleven; W/S and the arrows move, Space serves |
 
 ## Building
 
