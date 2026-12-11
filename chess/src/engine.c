@@ -34,6 +34,7 @@ const char *const level_names[LEVELS] = { "Beginner", "Easy", "Medium", "Hard", 
 #define MATE      30000
 #define MATE_NEAR (MATE - 1000)     /* scores beyond this are mates */
 #define MAX_PLY   64
+#define VARIETY_PLIES 8             /* the opening: four moves each */
 
 /* ---------------------------------------------------------- evaluation -- */
 
@@ -86,11 +87,35 @@ static void eval_init(void)
     eval_ready = true;
 }
 
-/* For the side to move. */
-static int evaluate(const struct position *p)
+/* Pawn structure, king shelter and rook files, in [colour] = {mg, eg}
+ * terms added to the totals below. */
+#define DOUBLED_MG   10
+#define DOUBLED_EG   20
+#define ISOLATED_MG  12
+#define ISOLATED_EG  15
+#define SHIELD_NEAR  12     /* a pawn right in front of the king          */
+#define SHIELD_FAR    6     /* ... or one square further                  */
+#define SHIELD_NONE  15     /* no pawn of ours on that file at all        */
+#define ROOK_OPEN    20     /* no pawns on the file                       */
+#define ROOK_HALF    10     /* none of ours                               */
+
+/* For the side to move. Material and piece-square bonuses, then pawn
+ * structure (doubled and isolated pawns cost, passed pawns earn more the
+ * further they are, most in the endgame), the king's pawn shelter (a
+ * middlegame term: it fades as material goes), rooks on open files, and
+ * the bishop pair. Exported as engine_evaluate for the self-test. */
+int engine_evaluate(const struct position *p)
 {
+    if (!eval_ready)
+        eval_init();
     int mg = 0, eg = 0, phase = 0;
     int bishops[2] = { 0, 0 };
+    int count[2][8] = { { 0 } };            /* pawns per file */
+    int lowest[2][8], highest[2][8];        /* their ranks: lowest/highest */
+    for (int f = 0; f < 8; f++) {
+        lowest[0][f] = lowest[1][f] = 8;
+        highest[0][f] = highest[1][f] = -1;
+    }
     for (int sq = 0; sq < 64; sq++) {
         uint8_t pc = p->sq[sq];
         if (pc == EMPTY)
@@ -103,6 +128,75 @@ static int evaluate(const struct position *p)
         phase += phase_of[k];
         if (k == BISHOP)
             bishops[c]++;
+        if (k == PAWN) {
+            int f = FILE_OF(sq), r = RANK_OF(sq);
+            count[c][f]++;
+            if (r < lowest[c][f]) lowest[c][f] = r;
+            if (r > highest[c][f]) highest[c][f] = r;
+        }
+    }
+    for (int c = 0; c < 2; c++) {
+        int sign = c == WHITE ? 1 : -1, them = c ^ 1;
+        for (int f = 0; f < 8; f++) {
+            if (count[c][f] == 0)
+                continue;
+            if (count[c][f] > 1) {
+                mg -= sign * DOUBLED_MG * (count[c][f] - 1);
+                eg -= sign * DOUBLED_EG * (count[c][f] - 1);
+            }
+            bool left = f > 0 && count[c][f - 1], right = f < 7 && count[c][f + 1];
+            if (!left && !right) {
+                mg -= sign * ISOLATED_MG * count[c][f];
+                eg -= sign * ISOLATED_EG * count[c][f];
+            }
+            /* The front pawn of the file is passed if no enemy pawn on
+             * this or a next file stands ahead of it (or level: it
+             * would block or take on the way). */
+            int r = c == WHITE ? highest[c][f] : lowest[c][f];
+            bool passed = true;
+            for (int g = f - 1; g <= f + 1 && passed; g++) {
+                if (g < 0 || g > 7 || count[them][g] == 0)
+                    continue;
+                if (c == WHITE ? highest[them][g] > r : lowest[them][g] < r)
+                    passed = false;
+            }
+            if (passed) {
+                int adv = c == WHITE ? r - 1 : 6 - r;     /* 0 at home, 5 one step from queening */
+                mg += sign * adv * adv * 2;
+                eg += sign * (adv * adv * 5 + 10);
+            }
+        }
+        /* The king's shelter: the three files around it, pawns one or
+         * two squares in front. */
+        int ksq = p->king[c], kf = FILE_OF(ksq), kr = RANK_OF(ksq);
+        int up = c == WHITE ? 1 : -1;
+        if (kr == (c == WHITE ? 0 : 7) || kr == (c == WHITE ? 1 : 6)) {
+            int shelter = 0;
+            for (int g = kf - 1; g <= kf + 1; g++) {
+                if (g < 0 || g > 7)
+                    continue;
+                int r1 = kr + up, r2 = kr + 2 * up;
+                if (r1 >= 0 && r1 < 8 && p->sq[SQ(g, r1)] == PIECE(c, PAWN))
+                    shelter += SHIELD_NEAR;
+                else if (r2 >= 0 && r2 < 8 && p->sq[SQ(g, r2)] == PIECE(c, PAWN))
+                    shelter += SHIELD_FAR;
+                else if (count[c][g] == 0)
+                    shelter -= SHIELD_NONE;
+            }
+            mg += sign * shelter;
+        } else {
+            mg -= sign * 3 * SHIELD_NONE;           /* a wandering king in the middlegame */
+        }
+    }
+    /* Rooks on open and half-open files. */
+    for (int sq = 0; sq < 64; sq++) {
+        uint8_t pc = p->sq[sq];
+        if (KIND_OF(pc) != ROOK)
+            continue;
+        int c = COLOUR_OF(pc), f = FILE_OF(sq), sign = c == WHITE ? 1 : -1;
+        int bonus = count[c][f] == 0 ? (count[c ^ 1][f] == 0 ? ROOK_OPEN : ROOK_HALF) : 0;
+        mg += sign * bonus;
+        eg += sign * bonus / 2;
     }
     if (bishops[WHITE] >= 2) { mg += 30; eg += 50; }
     if (bishops[BLACK] >= 2) { mg -= 30; eg -= 50; }
@@ -111,6 +205,8 @@ static int evaluate(const struct position *p)
     int score = (mg * phase + eg * (24 - phase)) / 24;
     return p->turn == WHITE ? score : -score;
 }
+
+#define evaluate engine_evaluate
 
 /* -------------------------------------------------------- the table -- */
 
@@ -363,9 +459,9 @@ void search_limits_for(int level, uint64_t seed, struct search_limits *out)
     static const struct search_limits table[LEVELS] = {
         { .depth = 1,  .nodes = 20000,    .time_ms = 0,    .blunder = 180 },
         { .depth = 2,  .nodes = 60000,    .time_ms = 0,    .blunder = 50 },
-        { .depth = 4,  .nodes = 400000,   .time_ms = 800,  .blunder = 0 },
-        { .depth = 40, .nodes = 3000000,  .time_ms = 1500, .blunder = 0 },
-        { .depth = 40, .nodes = 12000000, .time_ms = 4000, .blunder = 0 },
+        { .depth = 4,  .nodes = 400000,   .time_ms = 800,  .blunder = 0, .variety = 25 },
+        { .depth = 40, .nodes = 3000000,  .time_ms = 1500, .blunder = 0, .variety = 15 },
+        { .depth = 40, .nodes = 12000000, .time_ms = 4000, .blunder = 0, .variety = 12 },
     };
     if (level < 0)
         level = 0;
@@ -412,14 +508,24 @@ void engine_search(const struct game *g, const struct search_limits *lim,
     for (int i = from < 0 ? 0 : from; i <= g->plies; i++)
         S.path[S.path_len++] = g->seen[i];
 
+    /* Opening variety: in the first moves, each root move gets a small
+     * random bonus, the same at every depth, so the stronger levels don't
+     * play one opening every game but never pick a really worse move. */
+    int bias[MAX_MOVES] = { 0 };
+    if (lim->variety > 0 && g->plies < VARIETY_PLIES) {
+        uint64_t s = lim->seed ? lim->seed : 0x9E3779B97F4A7C15ull;
+        for (int i = 0; i < n; i++)
+            bias[i] = (int)(rng(&s) % (uint64_t)(lim->variety + 1));
+    }
     int scores[MAX_MOVES];
     for (int depth = 1; depth <= lim->depth; depth++) {
         int alpha = -INF, best = -INF;
         move_t best_move = MOVE_NONE;
-        /* Last iteration's best first. */
+        /* Last iteration's best first (its bonus goes with it). */
         for (int i = 0; i < n; i++)
             if (root[i] == out->best) {
                 move_t t = root[0]; root[0] = root[i]; root[i] = t;
+                int b = bias[0]; bias[0] = bias[i]; bias[i] = b;
                 break;
             }
         for (int i = 0; i < n; i++) {
@@ -431,12 +537,19 @@ void engine_search(const struct game *g, const struct search_limits *lim,
             if (lim->blunder > 0) {
                 /* Every move's true score, to choose among the near-best. */
                 score = -negamax(&p, depth - 1, -INF, INF, 1);
-            } else if (i == 0) {
-                score = -negamax(&p, depth - 1, -INF, -alpha, 1);
             } else {
-                score = -negamax(&p, depth - 1, -alpha - 1, -alpha, 1);
-                if (score > alpha)
-                    score = -negamax(&p, depth - 1, -INF, -alpha, 1);
+                /* Searched against alpha less this move's bonus, then
+                 * the bonus added: compared on the same scale. */
+                int a = alpha == -INF ? -INF : alpha - bias[i];
+                if (i == 0 || a == -INF) {
+                    score = -negamax(&p, depth - 1, -INF, -a, 1);
+                } else {
+                    score = -negamax(&p, depth - 1, -a - 1, -a, 1);
+                    if (score > a)
+                        score = -negamax(&p, depth - 1, -INF, -a, 1);
+                }
+                if (score > -MATE_NEAR && score < MATE_NEAR)
+                    score += bias[i];
             }
             S.path_len--;
             move_unmake(&p, root[i], &u);

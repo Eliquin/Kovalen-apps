@@ -252,6 +252,47 @@ int chess_selftest(void)
     int mate_score = 0;
     move_t two = engine_move("6k1/8/8/8/8/8/8/KRR5 w - - 0 1", 5, &mate_score);
     check(two != MOVE_NONE && mate_score >= 30000 - 3, "the engine sees a mate in two (two rooks)");
+    /* The judgement: each pair differs in one thing only. */
+    struct position a, b;
+    #define BETTER(fa, fb, what) \
+        check(position_from_fen(&a, fa) && position_from_fen(&b, fb) && \
+              engine_evaluate(&a) > engine_evaluate(&b), what)
+    BETTER("4k3/8/3P4/8/8/8/8/4K3 w - - 0 1", "4k3/8/8/8/8/3P4/8/4K3 w - - 0 1",
+           "a passed pawn is worth more the further it is");
+    BETTER("4k3/8/8/8/8/8/2P1P3/4K3 w - - 0 1", "4k3/8/8/8/8/4P3/4P3/4K3 w - - 0 1",
+           "two pawns apart beat doubled pawns");
+    BETTER("4k3/p7/8/8/3P4/8/8/4K3 w - - 0 1", "4k3/2p5/8/8/3P4/8/8/4K3 w - - 0 1",
+           "a pawn with no enemy pawn ahead counts as passed");
+    BETTER("r2q2k1/5ppp/8/8/8/8/5PPP/R2Q2K1 w - - 0 1", "r2q2k1/5ppp/8/8/8/8/PPP5/R2Q2K1 w - - 0 1",
+           "pawns in front of the castled king shelter it");
+    BETTER("4k3/pp6/8/8/8/8/PP6/3RK3 w - - 0 1", "4k3/pp6/8/8/8/8/PP6/R3K3 w - - 0 1",
+           "a rook on an open file beats one behind its pawn");
+    check(position_from_fen(&a, start) && engine_evaluate(&a) > -20 && engine_evaluate(&a) < 20,
+          "the start position judged about equal");
+
+    /* Variety: the stronger levels open in more than one way. */
+    char firsts[LEVELS * 8][6];
+    int distinct = 0;
+    for (int seed = 1; seed <= 8; seed++) {
+        game_new(&g);
+        struct search_limits lim;
+        search_limits_for(3, (uint64_t)seed * 104729, &lim);
+        lim.depth = 4;
+        lim.time_ms = 0;
+        lim.nodes = 0;
+        struct search_report rep;
+        engine_search(&g, &lim, NULL, &rep);
+        char uci[6];
+        move_uci(rep.best, uci);
+        bool seen = false;
+        for (int i = 0; i < distinct; i++)
+            seen |= strcmp(firsts[i], uci) == 0;
+        if (!seen)
+            memcpy(firsts[distinct++], uci, sizeof uci);
+    }
+    printf("  Hard's first moves over 8 games: %d different\n", distinct);
+    check(distinct >= 2, "the stronger levels vary their opening");
+
     bool levels = true;
     for (int level = 0; level < LEVELS; level++) {
         game_new(&g);

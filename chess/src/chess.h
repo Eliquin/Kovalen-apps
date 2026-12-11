@@ -143,7 +143,8 @@ struct search_limits {
     int      depth;         /* plies at most                              */
     uint64_t nodes;         /* 0: no limit                                */
     uint64_t time_ms;       /* 0: no limit                                */
-    int      blunder;       /* 0-100: how loose the choice among the best  */
+    int      blunder;       /* centipawns: choose among moves this close to the best */
+    int      variety;       /* centipawns of random bonus per move in the opening */
     uint64_t seed;
 };
 
@@ -163,6 +164,9 @@ struct search_report {
 void engine_search(const struct game *g, const struct search_limits *lim,
                    const volatile int *stop, struct search_report *out);
 void engine_new_game(void);
+/* The engine's judgement of a position, in centipawns for the side to
+ * move (no search). */
+int  engine_evaluate(const struct position *p);
 
 /* ------------------------------------------------------------- selftest -- */
 

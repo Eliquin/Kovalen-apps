@@ -43,6 +43,7 @@
 #define C_SELECTED  gfx_rgba(0x2D, 0x7D, 0xD2, 0x90)
 #define C_TARGET    gfx_rgba(0x10, 0x10, 0x10, 0x48)
 #define C_CHECK     gfx_rgba(0xE5, 0x4B, 0x4B, 0xB0)
+#define C_HINT      gfx_rgb(0x4C, 0xC3, 0x6E)          /* the look's "good" */
 
 /* The pieces. */
 #define C_WHITE_FILL gfx_rgb(0xF6, 0xF3, 0xEA)
@@ -350,8 +351,12 @@ static void draw_board(struct gfx_surface *s, const struct layout *l, const stru
             gfx_draw_text(s, coord, r.x + r.w - gfx_text_width(coord, t) - 3,
                           r.y + r.h - coord->line_height - 1, t, ink);
         }
-        if (p->sq[sq] != EMPTY)
+        /* A piece in the mouse's hand, or sliding in, is drawn last. */
+        bool moving = sq == sc->drag_square || (sc->slide != MOVE_NONE && sq == MOVE_TO(sc->slide));
+        if (p->sq[sq] != EMPTY && !moving)
             draw_piece(s, p->sq[sq], r, have_masks);
+        if (sc->hint != MOVE_NONE && (sq == MOVE_FROM(sc->hint) || sq == MOVE_TO(sc->hint)))
+            gfx_draw_rect(s, gfx_rect_inset(r, 2), l->square >= 48 ? 4 : 2, C_HINT);
         if (sc->targets & (1ull << sq)) {
             float cx = (float)r.x + r.w / 2.0f, cy = (float)r.y + r.h / 2.0f;
             if (p->sq[sq] != EMPTY)
@@ -361,6 +366,21 @@ static void draw_board(struct gfx_surface *s, const struct layout *l, const stru
         }
         if (sq == sc->cursor)
             gfx_draw_rect(s, gfx_rect_inset(r, 1), l->square >= 48 ? 3 : 2, C_ACCENT);
+    }
+    if (sc->slide != MOVE_NONE && p->sq[MOVE_TO(sc->slide)] != EMPTY) {
+        struct gfx_rect a = art_square_rect(l, sc->flipped, MOVE_FROM(sc->slide));
+        struct gfx_rect b = art_square_rect(l, sc->flipped, MOVE_TO(sc->slide));
+        float t = sc->slide_t < 0 ? 0 : sc->slide_t > 1 ? 1 : sc->slide_t;
+        t = t * t * (3 - 2 * t);                /* ease in and out */
+        struct gfx_rect m = a;
+        m.x = a.x + (int32_t)((float)(b.x - a.x) * t);
+        m.y = a.y + (int32_t)((float)(b.y - a.y) * t);
+        draw_piece(s, p->sq[MOVE_TO(sc->slide)], m, have_masks);
+    }
+    if (sc->drag_square >= 0 && p->sq[sc->drag_square] != EMPTY) {
+        struct gfx_rect m = gfx_rect_make(sc->drag_x - l->square / 2, sc->drag_y - l->square / 2,
+                                          l->square, l->square);
+        draw_piece(s, p->sq[sc->drag_square], m, have_masks);
     }
     if (sc->promo_square >= 0) {
         int colour = RANK_OF(sc->promo_square) == 7 ? WHITE : BLACK;

@@ -12,7 +12,7 @@
 #include "chess.h"
 #include "gfx/gfx.h"
 
-enum button { BTN_NEW, BTN_UNDO, BTN_FLIP, BTN_LEVEL, BTN_SIDE, BTN_OPPONENT, BUTTONS };
+enum button { BTN_NEW, BTN_UNDO, BTN_HINT, BTN_FLIP, BTN_LEVEL, BTN_SIDE, BTN_OPPONENT, BUTTONS };
 
 struct layout {
     int32_t width, height;
@@ -33,6 +33,11 @@ struct scene {
     int  hot_button;                /* under the pointer, or -1 */
     const char (*san)[12];          /* the moves played, named */
     int  san_count;
+    move_t hint;                    /* a suggested move to outline, or MOVE_NONE */
+    int  drag_square;               /* a piece picked up by the mouse, or -1 */
+    int32_t drag_x, drag_y;         /* ... drawn centred here */
+    move_t slide;                   /* a move being shown sliding, or MOVE_NONE */
+    float  slide_t;                 /* ... how far: 0 at its start, 1 there */
 };
 
 void art_layout(struct layout *l, int32_t width, int32_t height);
