@@ -24,7 +24,7 @@
 # =============================================================================
 KOVALEN ?= kovalen
 KOVALEN := $(abspath $(KOVALEN))
-APPS    := video snake invaders tetris breakout kovi chomp lightsout
+APPS    := video snake invaders tetris breakout kovi chomp lightsout g2048
 BUILD   := build
 HERE    := $(abspath .)
 
