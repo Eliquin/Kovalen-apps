@@ -13,6 +13,15 @@ drag-and-drop find it exactly as they find a system program.
 |----------|--------------|------------|
 | `video/` | Video Player | Films and series (MKV, MP4, AVI, WebM...) with subtitles, built on FFmpeg and dav1d |
 | `snake/` | Snake        | The snake game in the Terminal: arrows or WASD to steer, P to pause, Q to quit |
+| `invaders/` | Space Invaders | Shoot the descending aliens in the Terminal: arrows or A/D to move, Space to fire, P to pause, Q to quit |
+| `tetris/` | Tetris | Falling blocks in the Terminal: arrows or WASD to move, Up/W to rotate, Space to drop, P to pause, Q to quit |
+| `breakout/` | Breakout | Break the bricks in the Terminal: arrows or A/D to move, Space to launch, P to pause, Q to quit; ten levels |
+| `kovi/` | Kovi's Quest | An original platform adventure in a window: run, jump and stomp through four worlds with power-ups; Ctrl+1..7 cheats (Ctrl+1 god mode) |
+| `chomp/` | Chomp | A maze chase in the Terminal: arrows or WASD to steer, eat the dots, power pellets let you eat the ghosts; P to pause, Q to quit |
+| `lightsout/` | Lights Out | The light-flipping puzzle in the Terminal: pick 3x3, 3x4, 4x4, 5x5 or your own size (up to 10x10), then arrows or WASD to move, Space to press, N new puzzle, M menu, Q quit |
+| `g2048/` | 2048 | The sliding-tile puzzle in the Terminal: arrows or WASD to slide, equal tiles merge; R to restart, Q to quit |
+| `tankfort/` | Tank Fort | An original tank battle in a window: guard the beacon against twenty tanks a stage over eight stages, with brick, steel, water, forest, ice and power-ups; Ctrl+1..6 cheats (Ctrl+1 god mode) |
+| `rally/` | Paddle Rally | A two-paddle ball game in the Terminal: one player against the computer (easy, medium, hard) or two players on one keyboard, first to eleven; W/S and the arrows move, Space serves |
 
 ## Building
 
