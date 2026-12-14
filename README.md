@@ -24,6 +24,7 @@ drag-and-drop find it exactly as they find a system program.
 | `tankfort/` | Tank Fort | An original tank battle in a window: guard the beacon against twenty tanks a stage over eight stages, with brick, steel, water, forest, ice and power-ups; Ctrl+1..6 cheats (Ctrl+1 god mode) |
 | `rally/` | Paddle Rally | A two-paddle ball game in the Terminal: one player against the computer (easy, medium, hard) or two players on one keyboard, first to eleven; W/S and the arrows move, Space serves |
 | `chess/` | Chess | Chess in a window, against the computer (five levels, Beginner to Expert, thinking on its own thread, varied openings) or a friend on one screen: drag or click, or the keys; promotion choice, hint, take back, flip, move list, sliding moves and move sounds; the board, pieces and sounds are made by the app itself |
+| `kovalenchess/` | KovalenChess | Chess with cards, built on Chess: one shared shuffled deck of 40 (20 kinds, two of each; a new 40 when it runs out), a card drawn by each player every full turn into a hand of five, one played a turn on one piece - guards (Shield, Fortress, Thorns), new moves (Knight's Leap, Lance, Blink, Swap, Quick Step, ...), pawn cards (Charge, Field Promotion, Revive, ...) and hexes (Freeze, Disarm); both hands face up above and below the board, the deck face down; the computer plays cards too, and Hint suggests them |
 
 ## Building
 
