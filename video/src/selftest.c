@@ -96,6 +96,152 @@ static double seconds_now(void)
     return uptime_ns() / 1e9;
 }
 
+/* ------------------------------------------------------- 0. the speed */
+
+/* A 440 Hz stereo tone at 48 kHz: frame i. */
+static int16_t tone_at(long i)
+{
+    return (int16_t)lrint(8000 * sin(i * 2 * M_PI * 440 / VIDEO_RATE));
+}
+
+/* One speed through the stretch: the length scales, the pitch and the
+ * loudness stay, nothing clicks, and the blocks' times follow the input. */
+static void check_stretch_at(double speed)
+{
+    enum { SECONDS = 2, IN = VIDEO_RATE * SECONDS, CHUNK = 1000, OUT_MAX = IN * 2 + 8192 };
+    static int16_t in[CHUNK * 2], out[OUT_MAX * 2];
+    struct stretch st = { 0 };
+    stretch_reset(&st);
+    long made = 0;
+    double first_pts = -1, last_pts = -1;
+    bool pts_ok = true;
+    for (long at = 0; at < IN; at += CHUNK) {
+        for (int i = 0; i < CHUNK; i++)
+            in[i * 2] = in[i * 2 + 1] = tone_at(at + i);
+        CHECK(stretch_push(&st, in, CHUNK, 7.0 + (double)at / VIDEO_RATE) == 0, "%.1fx push", speed);
+        for (;;) {
+            double pts = -1;
+            int n = stretch_pull(&st, speed, out + made * 2, (int)(OUT_MAX - made), &pts);
+            if (n == 0)
+                break;
+            /* each block starts where the output so far has reached, in media
+             * time: the first window's half at the input's own pace (the
+             * stretch is primed with it), the rest at the speed */
+            double expect = 7.0 + (made == 0 ? 0
+                : (STRETCH_HOP + (double)(made - STRETCH_HOP) * speed) / VIDEO_RATE);
+            if (fabs(pts - expect) > (STRETCH_SEEK + 8.0) / VIDEO_RATE)
+                pts_ok = false;
+            if (first_pts < 0)
+                first_pts = pts;
+            last_pts = pts;
+            made += n;
+        }
+    }
+    CHECK(fabs(first_pts - 7.0) < 1e-9, "%.1fx: the output starts at the input's time (%f)",
+          speed, first_pts);
+    CHECK(pts_ok, "%.1fx: the blocks' times follow the input (last %f)", speed, last_pts);
+    long expect = lround(IN / speed);
+    long slack = STRETCH_N + STRETCH_SEEK + STRETCH_HOP;
+    CHECK(made <= expect && made >= expect - slack / speed - STRETCH_HOP,
+          "%.1fx: %ld frames out of %d, about %ld wanted", speed, made, IN, expect);
+    /* past the first window: zero crossings (the pitch), loudness, jumps */
+    long crossings = 0, jumps = 0;
+    double energy = 0, diff = 0;
+    long from = STRETCH_N, to = made - STRETCH_N;
+    for (long i = from; i < to; i++) {
+        int16_t a = out[(i - 1) * 2], b = out[i * 2];
+        crossings += (a < 0) != (b < 0);
+        energy += (double)b * b;
+        if (abs(b - a) > 8000 * 2 * M_PI * 440 / VIDEO_RATE * 1.6)
+            jumps++;
+        if (speed == 1.0)
+            diff = fmax(diff, fabs((double)b - tone_at(i)));
+        if (out[i * 2] != out[i * 2 + 1])
+            jumps++;                                /* stereo stays together */
+    }
+    double hz = crossings / 2.0 / ((double)(to - from) / VIDEO_RATE);
+    double rms = sqrt(energy / (double)(to - from));
+    CHECK(fabs(hz - 440) < 440 * 0.02, "%.1fx: the pitch stays: %.1f Hz", speed, hz);
+    CHECK(fabs(rms - 8000 / sqrt(2)) < 8000 / sqrt(2) * 0.08, "%.1fx: the loudness stays: %.0f",
+          speed, rms);
+    CHECK(jumps == 0, "%.1fx: %ld clicks", speed, jumps);
+    if (speed == 1.0)
+        CHECK(diff <= 2, "1.0x: the input itself (off by %.0f)", diff);
+    stretch_free(&st);
+}
+
+static void check_speed_parts(void)
+{
+    static const double speeds[] = { 0.5, 0.7, 1.0, 1.3, 1.5, 2.0 };
+    for (size_t i = 0; i < sizeof speeds / sizeof speeds[0]; i++)
+        check_stretch_at(speeds[i]);
+
+    /* too little room or input: nothing, and no harm */
+    struct stretch st = { 0 };
+    stretch_reset(&st);
+    int16_t few[200 * 2] = { 0 }, out[STRETCH_HOP * 2];
+    CHECK(stretch_push(&st, few, 200, 0) == 0, "a short push");
+    CHECK(stretch_pull(&st, 1.5, out, STRETCH_HOP, NULL) == 0, "not enough input yet");
+    CHECK(stretch_pull(&st, 1.5, out, STRETCH_HOP - 1, NULL) == 0, "no room for a block");
+    stretch_free(&st);
+
+    /* the clock's map: before, on, between and after the anchors */
+    struct speed_anchor a[] = { { 1000, 10.0, 1.0 }, { 49000, 11.0, 2.0 }, { 97000, 13.0, 0.5 } };
+    CHECK(fabs(speed_map(a, 3, 0) - 10.0) < 1e-9, "before the first anchor");
+    CHECK(fabs(speed_map(a, 3, 25000) - 10.5) < 1e-9, "at 1.0x");
+    CHECK(fabs(speed_map(a, 3, 49000) - 11.0) < 1e-9, "on an anchor");
+    CHECK(fabs(speed_map(a, 3, 73000) - 12.0) < 1e-9, "at 2.0x");
+    CHECK(fabs(speed_map(a, 3, 145000) - 13.5) < 1e-9, "at 0.5x");
+    CHECK(speed_map(a, 0, 5) == 0, "no anchors");
+}
+
+/* A clip played at 2.0x, then 0.5x: its clock - the sound's, or the
+ * monotonic one without a sound card - runs at that speed, and so do its
+ * pictures. */
+static void check_speed_playing(const char *dir)
+{
+    char path[1024], why[200];
+    snprintf(path, sizeof path, "%s/h264-aac-movtext.mp4", dir);
+    struct engine e;
+    struct engine_options opt = { .volume = 0, .speed = 2.0 };
+    if (engine_open(&e, path, &opt, false, why, sizeof why) < 0) {
+        CHECK(false, "%s: %s", path, why);
+        return;
+    }
+    struct picture cur = { 0 };
+    double limit = seconds_now() + WAIT_LIMIT_MS / 1000.0;
+    /* until it really plays (the first picture, the first sound) */
+    while (seconds_now() < limit && (cur.frame == NULL || engine_waiting(&e))) {
+        engine_pick(&e, engine_clock(&e, uptime_ns()), &cur);
+        nap_ms(5);
+    }
+    double rate[2] = { 0, 0 };
+    for (int step = 0; step < 2; step++) {
+        if (step == 1)
+            engine_speed(&e, 0.5);
+        double wall0 = seconds_now(), media0 = engine_clock(&e, uptime_ns());
+        if (step == 1) {
+            /* the stream's buffer still holds sound made at 2.0x */
+            nap_ms(VIDEO_STREAM_MS + 100);
+            wall0 = seconds_now();
+            media0 = engine_clock(&e, uptime_ns());
+        }
+        while (seconds_now() < wall0 + 0.4) {
+            engine_pick(&e, engine_clock(&e, uptime_ns()), &cur);
+            nap_ms(5);
+        }
+        double wall1 = seconds_now(), media1 = engine_clock(&e, uptime_ns());
+        rate[step] = (media1 - media0) / (wall1 - wall0);
+    }
+    CHECK(fabs(rate[0] - 2.0) < 0.3, "at 2.0x the clock runs %.2f s a second", rate[0]);
+    CHECK(fabs(rate[1] - 0.5) < 0.15, "at 0.5x the clock runs %.2f s a second", rate[1]);
+    CHECK(cur.frame != NULL && cur.pts > 0.6, "the pictures went on with it (at %.2f s)", cur.pts);
+    printf("video selftest: speed: the clock ran %.2fx and %.2fx (%s)\n", rate[0], rate[1],
+           e.mono ? "no sound card: the monotonic clock" : "the sound's clock");
+    picture_release(&cur);
+    engine_close(&e);
+}
+
 /* --------------------------------------------------------- 1. subtitles */
 
 static void check_subtitle_parsing(void)
@@ -676,6 +822,7 @@ int video_selftest(int argc, char **argv)
     }
     printf("video selftest: %d processors\n", av_cpu_count());
     check_subtitle_parsing();
+    check_speed_parts();
 
     char list_path[1024];
     snprintf(list_path, sizeof list_path, "%s/list.txt", av);
@@ -693,6 +840,7 @@ int video_selftest(int argc, char **argv)
             fflush(stdout);
         }
         fclose(list);
+        check_speed_playing(av);
         check_subtitle_tracks(av, "h264-aac-movtext.mp4", 1);
         check_subtitle_tracks(av, "h264-ac3-srt-ass.mkv", 2);
         check_subtitle_tracks(av, "vp8-vorbis-webvtt.webm", 1);

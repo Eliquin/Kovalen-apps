@@ -9,6 +9,8 @@
  *               resamples to 48 kHz and writes to a Kovalen sound stream.
  *               Bounded queues between them; the pictures are handed to
  *               the window's thread, which picks the one due on the clock
+ *   stretch.c   faster or slower sound at the same pitch (WSOLA), and the
+ *               map from the sound stream's frames to media time
  *   subs.c      subtitles: text out of SRT/ASS/WebVTT/mov_text, an
  *               external .srt beside the file (UTF-8, or Latin-1)
  *   view.c      drawing: the picture scaled into the window's frame by
@@ -87,6 +89,48 @@ void sub_plain_text(const char *ass, bool is_ass, char *out, size_t size);
 /* Valid UTF-8? */
 bool sub_utf8_valid(const char *s, size_t n);
 
+/* --------------------------------------------------------------- stretch.c */
+
+#define STRETCH_N           1024        /* a window: 21 ms                          */
+#define STRETCH_HOP         (STRETCH_N / 2)
+#define STRETCH_SEEK        192         /* how far a window may move to line up     */
+#define STRETCH_IN_MAX      (1u << 20)  /* input frames held, at most (a bound)     */
+#define STRETCH_SPEED_MIN   0.5
+#define STRETCH_SPEED_MAX   2.0
+/* Playing speed in tenths: the [ and ] keys step it by one. */
+#define SPEED_TENTHS_MIN    5
+#define SPEED_TENTHS_MAX    20
+
+struct stretch {
+    float   *in;                        /* stereo input, as floats                  */
+    size_t   in_len, in_cap;            /* frames                                   */
+    double   in_pts;                    /* media time of in[0] (s)                  */
+    double   pos;                       /* where the next window is due (frames)    */
+    long     prev;                      /* where the last one was taken (-1: none)  */
+    float    ola[STRETCH_N * 2];        /* the output being overlapped and added    */
+};
+
+void stretch_reset(struct stretch *s);
+void stretch_free(struct stretch *s);
+/* Add s16 stereo input whose first frame is at media time pts. 0, or -1
+ * (no memory, or more than STRETCH_IN_MAX frames waiting). */
+int  stretch_push(struct stretch *s, const int16_t *samples, int frames, double pts);
+/* Output at `speed` (clamped to 0.5..2.0) into out, in whole blocks of
+ * STRETCH_HOP frames, at most max_frames: the frames made (0: it needs
+ * more input). *pts: the media time the output starts at. */
+int  stretch_pull(struct stretch *s, double speed, int16_t *out, int max_frames, double *pts);
+
+/* Where the speed changed on the sound stream: from stream frame `frame`
+ * on, media time runs from `pts` at `speed` seconds per second. */
+struct speed_anchor {
+    uint64_t frame;
+    double   pts;
+    double   speed;
+};
+#define SPEED_ANCHORS_MAX   32
+/* The media time heard at stream frame `frames` (anchors in order). */
+double speed_map(const struct speed_anchor *a, int count, uint64_t frames);
+
 /* ---------------------------------------------------------------- engine.c */
 
 enum packet_kind { PKT_DATA, PKT_FLUSH, PKT_EOF };
@@ -145,6 +189,7 @@ struct engine_options {
     bool     bitexact;                  /* the decoders' bit-exact mode (tests)     */
     unsigned volume;                    /* 0..100                                   */
     bool     muted;
+    double   speed;                     /* 0 or 1.0: as recorded (engine_speed)     */
     enum engine_fault fault;            /* the self-test only                       */
     long     fault_after;
 };
@@ -199,16 +244,22 @@ struct engine {
     enum engine_stop stop;
     char             stop_text[200];
     /* The sound clock's base: media time base_pts is the stream's frame
-     * base_frames (the frames written when the seek flushed). */
+     * base_frames (the frames written when the seek flushed); then the
+     * anchors (the first is the base): where the speed changed on the
+     * stream. The clock lets go of those heard and passed. */
     bool             base_valid;
     double           base_pts;
     uint64_t         base_frames;
+    struct speed_anchor anchors[SPEED_ANCHORS_MAX];
+    int              anchor_count;
+    /* The playing speed (1.0: as recorded; 0.5..2.0), set by engine_speed. */
+    double           speed;
 
     /* The sound stream (handle) - written by the sound thread only. */
     int              stream;            /* -1: none (the clock is the monotonic one) */
     bool             paused;
     /* The monotonic clock, when there is no sound (or it has ended):
-     * media time mono_media at mono_ns, moving unless paused. */
+     * media time mono_media at mono_ns, moving at `speed` unless paused. */
     bool             mono;              /* the clock is the monotonic one now       */
     bool             mono_started;      /* (for this serial)                        */
     double           mono_media;
@@ -235,6 +286,11 @@ void picture_release(struct picture *p);
 void engine_seek(struct engine *e, double position);       /* from the start, s */
 void engine_pause(struct engine *e, bool paused);
 void engine_volume(struct engine *e, unsigned volume, bool muted);
+/* Play at `speed` (clamped to 0.5..2.0): the pictures and the clock at
+ * once, the sound - at the same pitch - from what is written next (the
+ * stream's buffer, VIDEO_STREAM_MS, still plays at the old speed; the
+ * clock follows exactly). It lasts through seeks and track changes. */
+void engine_speed(struct engine *e, double speed);
 /* The next sound track / subtitle choice; its label into out. */
 void engine_next_audio(struct engine *e, char *out, size_t size);
 void engine_next_subtitle(struct engine *e, char *out, size_t size);

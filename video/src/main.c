@@ -57,6 +57,8 @@
  *   F, F11 or double-click full screen                 Esc leaves it
  *   A next sound track         S next subtitles (the file's, the .srt, off)
  *   Home from the start        Ctrl+O open             Q or Ctrl+Q quit
+ *   [ / ] a tenth slower / faster (0.5x to 2.0x; the sound keeps its pitch,
+ *         and the speed shows beside the time while it isn't 1.0x)
  *
  * SETTINGS (defaults/video.conf in the app's folder, yours in
  * /config/video.conf): the
@@ -149,6 +151,7 @@ static struct {
     char              stopped[200];                 /* why it ended early: shown */
     unsigned          volume;
     bool              muted;
+    int               speed_tenths;                 /* 10: as recorded (the [ ] keys) */
 
     uint64_t          motion_ms;                    /* the pointer last moved     */
     bool              controls;                     /* shown now                  */
@@ -318,7 +321,8 @@ static void open_file(const char *path)
     app.paused = false;
     app.warned_bitmap = false;
     app.stopped[0] = '\0';
-    struct engine_options opt = { .volume = app.volume, .muted = app.muted };
+    struct engine_options opt = { .volume = app.volume, .muted = app.muted,
+                                  .speed = app.speed_tenths / 10.0 };
     char why[256];
     if (engine_open(&app.engine, path, &opt, false, why, sizeof why) < 0) {
         snprintf(app.error, sizeof app.error, "%s can't be played. %s", base_name(path), why);
@@ -383,6 +387,23 @@ static void set_volume(int volume, bool muted)
     if (app.loaded)
         engine_volume(&app.engine, app.volume, app.muted);
     osd(app.muted ? "Muted" : "Volume %u%%", app.volume);
+}
+
+/* [ and ]: a tenth slower or faster, 0.5x to 2.0x (the sound keeps its
+ * pitch: stretch.c). It stays for the files opened after, until the
+ * player is closed; it is not saved. */
+static void step_speed(int tenths)
+{
+    int to = app.speed_tenths + tenths;
+    if (to < SPEED_TENTHS_MIN || to > SPEED_TENTHS_MAX) {
+        osd("Speed %d.%dx (the %s)", app.speed_tenths / 10, app.speed_tenths % 10,
+            tenths < 0 ? "slowest" : "fastest");
+        return;
+    }
+    app.speed_tenths = to;
+    if (app.loaded)
+        engine_speed(&app.engine, to / 10.0);
+    osd(to == 10 ? "Speed %d.%dx (normal)" : "Speed %d.%dx", to / 10, to % 10);
 }
 
 static void set_fullscreen(bool on)
@@ -514,6 +535,11 @@ static void draw_controls(struct gfx_surface *s, const struct layout *l, double 
         snprintf(text, sizeof text, "%s / %s", now, total);
     } else {
         snprintf(text, sizeof text, "%s", now);
+    }
+    if (app.speed_tenths != 10) {                   /* not the recorded speed: say so */
+        size_t used = strlen(text);
+        snprintf(text + used, sizeof text - used, "   %d.%dx", app.speed_tenths / 10,
+                 app.speed_tenths % 10);
     }
     gfx_draw_text_in(s, look_font(LOOK_FONT_NORMAL), l->time, text, GFX_ALIGN_LEFT, LOOK_TEXT);
 
@@ -857,6 +883,12 @@ static void on_key(const struct input_event *in)
         return;
     }
     app.motion_ms = now_ms();                       /* a key shows the controls too */
+    /* [ and ] by the character they type, wherever the layout puts them */
+    if (!ctrl && (in->codepoint == '[' || in->codepoint == ']')) {
+        step_speed(in->codepoint == '[' ? -1 : 1);
+        invalidate();
+        return;
+    }
     switch (in->key) {
     case KEY_SPACE:     if (!repeat) toggle_pause(); break;
     case KEY_LEFT:      seek_by(shift ? -SEEK_BIG_STEP : -SEEK_STEP); break;
@@ -890,6 +922,8 @@ static void on_key(const struct input_event *in)
         break;
     case KEY_O:         if (ctrl && !repeat) open_dialog(); break;
     case KEY_Q:         if (!repeat) app.quit = true; break;
+    case KEY_LEFT_BRACKET:  if (in->codepoint == 0) step_speed(-1); break;
+    case KEY_RIGHT_BRACKET: if (in->codepoint == 0) step_speed(1); break;
     default:            break;
     }
     invalidate();
@@ -1004,6 +1038,7 @@ static void on_sigterm(int sig)
 static int run_window(const char *file)
 {
     app.prefs = settings_open("video");
+    app.speed_tenths = 10;                          /* each start: as recorded */
     app.volume = (unsigned)settings_get_int_in(app.prefs, "player", "volume", 100, 0, 100);
     app.muted = settings_get_bool(app.prefs, "player", "muted", false);
     int flags = scaler_flags_for(settings_get_string(app.prefs, "video", "scaler", "bilinear"));

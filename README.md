@@ -11,7 +11,7 @@ drag-and-drop find it exactly as they find a system program.
 
 | Folder   | App          | What it is |
 |----------|--------------|------------|
-| `video/` | Video Player | Films and series (MKV, MP4, AVI, WebM...) with subtitles, built on FFmpeg and dav1d |
+| `video/` | Video Player | Films and series (MKV, MP4, AVI, WebM...) with subtitles and playback speed (`[` and `]`, 0.5x to 2.0x in steps of 0.1, pitch kept), built on FFmpeg and dav1d |
 | `tcc/` | Tiny C Compiler | TinyCC with musl: compiles C programs on Kovalen itself (`tcc hello.c -o hello` in the Terminal); fetched at a fixed commit and built unchanged with Kovalen's musl, no TinyCC source in this repository |
 | `snake/` | Snake        | The snake game in the Terminal: arrows or WASD to steer, P to pause, Q to quit |
 | `invaders/` | Space Invaders | Shoot the descending aliens in the Terminal: arrows or A/D to move, Space to fire, P to pause, Q to quit |

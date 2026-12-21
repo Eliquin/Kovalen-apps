@@ -24,11 +24,18 @@
  * stream frame (base_frames: the frames written when it flushed) holds
  * which media time (base_pts: the first sample it wrote then); media time
  * = base_pts + (heard - base_frames) / 48000. Pausing pauses the stream,
- * whose position then stands still. The sound plays continuously; late
+ * whose position then stands still.
+ * At another speed (engine_speed, 0.5x-2.0x) the sound thread stretches
+ * the sound (stretch.c: the same pitch) and records an anchor where on
+ * the stream the new speed starts: media time = the anchor's pts + (heard
+ * - its frame) * its speed / 48000 (speed_map). Sound already in the
+ * stream's buffer plays out at the old speed, and the clock follows it
+ * exactly, so the pictures never drift from the sound. The sound plays continuously; late
  * pictures are dropped, never sound.
  * Without sound (none in the file, no decoder for it, no stream), and
  * once the sound has ended before the pictures, the clock is the
- * monotonic one, started when the first picture after a seek is taken.
+ * monotonic one, started when the first picture after a seek is taken,
+ * running at the speed.
  *
  * STOPPING EARLY: a read that keeps failing (the disk, or a damaged
  * stretch FFmpeg can't skip), an allocation that fails, or a decoder that
@@ -65,6 +72,7 @@
 #define DECODE_FAILS_MAX  48            /* packets a decoder fails on in a row: too */
 #define WRITE_CHUNK       (VIDEO_RATE / 50)  /* frames per write: 20 ms             */
 #define DECODER_STACK     (8u << 20)    /* decoding runs in our threads too         */
+#define STRETCH_OUT       (STRETCH_HOP * 8)  /* stretched frames made at a time     */
 
 static void nap_ms(unsigned ms)
 {
@@ -719,6 +727,10 @@ struct sound_state {
     int               serial;
     double            target;
     double            next_pts;             /* where the next sample is (NAN: unknown) */
+    uint64_t          written;              /* stream frames written (from the flush's) */
+    struct stretch    stretch;              /* in use since the speed first changed    */
+    bool              stretching;           /* (until the next flush)                  */
+    int16_t          *stretched;            /* its output, STRETCH_OUT frames           */
     int               failing;              /* packets failed in a row                 */
     long              packets;              /* decoded: for the self-test's fault      */
 };
@@ -726,14 +738,20 @@ struct sound_state {
 /* Write `frames` frames of s16 stereo to the stream; false when a seek
  * or the end made them unwanted. In fast mode the sound goes nowhere. */
 static bool write_sound(struct engine *e, struct sound_state *ss, const int16_t *samples,
-                        int frames, double pts)
+                        int frames, double pts, double speed)
 {
     pthread_mutex_lock(&e->lock);
     bool wanted = !e->abort && ss->serial == e->serial;
     if (wanted && !e->base_valid) {
         e->base_valid = true;
         e->base_pts = pts;
-        /* base_frames was set at the flush. */
+        /* base_frames was set at the flush, as was ss->written. */
+        e->anchors[0] = (struct speed_anchor){ e->base_frames, pts, speed };
+        e->anchor_count = 1;
+    } else if (wanted && e->anchors[e->anchor_count - 1].speed != speed &&
+               e->anchor_count < SPEED_ANCHORS_MAX) {
+        /* (sound_frame keeps the old speed while the list is full) */
+        e->anchors[e->anchor_count++] = (struct speed_anchor){ ss->written, pts, speed };
     }
     pthread_mutex_unlock(&e->lock);
     if (!wanted)
@@ -759,7 +777,21 @@ static bool write_sound(struct engine *e, struct sound_state *ss, const int16_t 
         p += taken;
         bytes -= (size_t)taken;
     }
+    ss->written += (uint64_t)frames;
     return true;
+}
+
+/* The speed the next sound is made at: the one asked for, unless the
+ * clock's anchors are full (a burst of key presses within the stream's
+ * buffer): then the last one, until the clock has let go of some. */
+static double sound_speed(struct engine *e)
+{
+    pthread_mutex_lock(&e->lock);
+    double speed = e->speed;
+    if (e->base_valid && e->anchor_count >= SPEED_ANCHORS_MAX)
+        speed = e->anchors[e->anchor_count - 1].speed;
+    pthread_mutex_unlock(&e->lock);
+    return speed;
 }
 
 static void sound_frame(struct engine *e, struct sound_state *ss, AVFrame *frame)
@@ -817,7 +849,30 @@ static void sound_frame(struct engine *e, struct sound_state *ss, AVFrame *frame
         got -= skip;
         pts = ss->target;
     }
-    write_sound(e, ss, samples, got, pts);
+    double speed = sound_speed(e);
+    if (!ss->stretching && speed == 1.0) {
+        write_sound(e, ss, samples, got, pts, 1.0);
+        return;
+    }
+    /* Another speed: from here to the next flush the sound goes through
+     * the stretch (at 1.0 too, so a change back is seamless). */
+    if (ss->stretched == NULL &&
+        (ss->stretched = av_malloc((size_t)STRETCH_OUT * 4)) == NULL)
+        return;                             /* no memory: this frame is not heard */
+    if (!ss->stretching) {
+        stretch_reset(&ss->stretch);
+        ss->stretching = true;
+    }
+    if (stretch_push(&ss->stretch, samples, got, pts) < 0) {
+        stretch_reset(&ss->stretch);        /* no memory: start again from the next */
+        return;
+    }
+    for (;;) {
+        double at = pts;
+        int made = stretch_pull(&ss->stretch, speed, ss->stretched, STRETCH_OUT, &at);
+        if (made == 0 || !write_sound(e, ss, ss->stretched, made, at, speed))
+            return;
+    }
 }
 
 static void receive_sound(struct engine *e, struct sound_state *ss, AVFrame *frame)
@@ -878,6 +933,8 @@ static void *audio_main(void *arg)
             }
             if (ss.swr != NULL)
                 swr_init(ss.swr);                   /* forget buffered samples */
+            ss.stretching = false;                  /* and stretched ones */
+            ss.written = written;
             ss.serial = n->serial;
             ss.target = n->target;
             ss.next_pts = NAN;
@@ -938,6 +995,8 @@ static void *audio_main(void *arg)
     swr_free(&ss.swr);
     av_channel_layout_uninit(&ss.in_layout);
     av_freep(&ss.buffer);
+    av_freep(&ss.stretched);
+    stretch_free(&ss.stretch);
     return NULL;
 }
 
@@ -947,6 +1006,7 @@ double engine_clock(struct engine *e, uint64_t at_ns)
 {
     pthread_mutex_lock(&e->lock);
     bool mono = e->mono, valid = e->base_valid, paused = e->paused;
+    double speed = e->speed;
     double base_pts = e->base_pts, target = e->target;
     uint64_t base_frames = e->base_frames;
     bool audio_done = e->audio_eof;
@@ -967,7 +1027,22 @@ double engine_clock(struct engine *e, uint64_t at_ns)
         if (audio_stream_position(e->stream, &frames, &now, &st) == 0) {
             if ((st.flags & AUDIO_STREAM_FLAG_PLAYING) && at_ns > now)
                 frames += (at_ns - now) * VIDEO_RATE / 1000000000ull;
-            double t = base_pts + ((double)frames - (double)base_frames) / VIDEO_RATE;
+            pthread_mutex_lock(&e->lock);
+            double t = base_pts;
+            if (e->base_valid && e->anchor_count > 0) {
+                t = speed_map(e->anchors, e->anchor_count, frames);
+                /* Anchors heard and passed are let go (the first stays). */
+                int passed = 0;
+                while (passed + 1 < e->anchor_count && e->anchors[passed + 1].frame <= frames)
+                    passed++;
+                if (passed > 0) {
+                    memmove(e->anchors, e->anchors + passed,
+                            (size_t)(e->anchor_count - passed) * sizeof e->anchors[0]);
+                    e->anchor_count -= passed;
+                }
+            }
+            pthread_mutex_unlock(&e->lock);
+            (void)base_frames;
             if (t < base_pts)
                 t = base_pts;
             if (audio_done && st.queued_frames == 0) {
@@ -987,7 +1062,7 @@ double engine_clock(struct engine *e, uint64_t at_ns)
         return target;
     if (paused || at_ns < mono_ns)
         return mono_media;
-    return mono_media + (double)(at_ns - mono_ns) / 1e9;
+    return mono_media + (double)(at_ns - mono_ns) / 1e9 * speed;
 }
 
 double engine_position(struct engine *e)
@@ -1118,10 +1193,26 @@ void engine_pause(struct engine *e, bool paused)
     if (paused != e->paused) {
         uint64_t now = uptime_ns();
         if (paused && e->mono_started && now > e->mono_ns)
-            e->mono_media += (double)(now - e->mono_ns) / 1e9;
+            e->mono_media += (double)(now - e->mono_ns) / 1e9 * e->speed;
         e->mono_ns = now;
         e->paused = paused;
     }
+    pthread_mutex_unlock(&e->lock);
+}
+
+void engine_speed(struct engine *e, double speed)
+{
+    if (!(speed >= STRETCH_SPEED_MIN))              /* NaN too */
+        speed = STRETCH_SPEED_MIN;
+    if (speed > STRETCH_SPEED_MAX)
+        speed = STRETCH_SPEED_MAX;
+    pthread_mutex_lock(&e->lock);
+    /* The monotonic clock goes on from where it is, at the new speed. */
+    uint64_t now = uptime_ns();
+    if (!e->paused && e->mono_started && now > e->mono_ns)
+        e->mono_media += (double)(now - e->mono_ns) / 1e9 * e->speed;
+    e->mono_ns = now;
+    e->speed = speed;
     pthread_mutex_unlock(&e->lock);
 }
 
@@ -1273,6 +1364,10 @@ int engine_open(struct engine *e, const char *path, const struct engine_options 
     e->audio_index = -1;
     e->sub_choice = SUB_OFF;
     e->opt = *opt;
+    e->speed = 1.0;
+    if (opt->speed > 0 && opt->speed != 1.0)
+        e->speed = opt->speed < STRETCH_SPEED_MIN ? STRETCH_SPEED_MIN
+                 : opt->speed > STRETCH_SPEED_MAX ? STRETCH_SPEED_MAX : opt->speed;
     snprintf(e->path, sizeof e->path, "%s", path);
     pthread_mutex_init(&e->lock, NULL);
     pthread_cond_init(&e->reader_cond, NULL);
