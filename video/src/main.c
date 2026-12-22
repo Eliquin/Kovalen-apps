@@ -39,7 +39,8 @@
  * pictures. Surround sound is mixed down to stereo. Subtitles: the file's
  * text tracks (SRT, ASS/SSA without their styling, WebVTT, mov_text) and
  * FILE.srt beside FILE (UTF-8 or Latin-1), shown at the bottom, outlined;
- * picture subtitles (PGS, DVD) are not shown yet.
+ * picture subtitles (PGS from Blu-ray, VobSub from DVDs) where the disc
+ * puts them on the picture, scaled with it (bitmap.c).
  *
  * OPENING: "Open..." and Ctrl+O show the system's file chooser (wm.h
  * wm_choose), starting in the open film's folder; with no desktop to ask
@@ -179,7 +180,9 @@ static struct {
     char              problem[200];
 
     bool              dirty, frame_wanted, animating;
-    bool              warned_bitmap;
+    struct bitmap_sub bitmap;                       /* the picture subtitle shown */
+    uint64_t          bitmap_id;                    /* its id (0: none)           */
+    struct bitmap_cache bitmap_cache;               /* ... scaled for the window  */
 
     /* video --selftest window */
     bool              test;
@@ -317,6 +320,9 @@ static void close_file(void)
     if (!app.loaded)
         return;
     save_settings();
+    bitmap_sub_free(&app.bitmap);
+    bitmap_cache_free(&app.bitmap_cache);
+    app.bitmap_id = 0;
     picture_release(&app.cur);
     engine_close(&app.engine);
     app.loaded = false;
@@ -329,7 +335,9 @@ static void open_file(const char *path)
     app.error[0] = '\0';
     app.ended = false;
     app.paused = false;
-    app.warned_bitmap = false;
+    bitmap_sub_free(&app.bitmap);
+    bitmap_cache_free(&app.bitmap_cache);
+    app.bitmap_id = 0;
     app.stopped[0] = '\0';
     app.key[0] = '\0';
     struct engine_options opt = { .volume = app.volume, .muted = app.muted,
@@ -652,8 +660,8 @@ static void draw(uint64_t at_ns)
     app.controls = controls_wanted();
     struct engine *e = &app.engine;
 
+    int32_t x = 0, y = 0, pw = 0, ph = 0;           /* the picture, as shown */
     if (app.loaded && app.cur.frame != NULL) {
-        int32_t x, y, pw, ph;
         picture_fit(app.cur.frame, e->sar, s->width, s->height, &x, &y, &pw, &ph);
         if (scale_into(&app.scaler, app.cur.frame, s->pixels + (size_t)y * s->stride + x,
                        s->stride, pw, ph) < 0)
@@ -685,6 +693,14 @@ static void draw(uint64_t at_ns)
         if (engine_subtitle(e, clock, text, sizeof text) > 0)
             draw_subtitle(s, gfx_surface_rect(s),
                           app.controls ? l.bar.y - 28 : s->height - s->height / 14, text);
+        /* A picture subtitle (PGS, DVD): on the picture where the disc
+         * puts it, scaled with it (bitmap.c). */
+        if (pw > 0) {
+            uint64_t id = engine_bitmap_subtitle(e, clock, app.bitmap_id, &app.bitmap);
+            app.bitmap_id = id;
+            if (id != 0)
+                draw_bitmap_subtitle(s, x, y, pw, ph, &app.bitmap, &app.bitmap_cache);
+        }
         if (app.controls)
             draw_controls(s, &l, clock - e->start < 0 ? 0 : clock - e->start);
     }
@@ -1061,10 +1077,6 @@ static void tick(void)
             /* Paused after a seek: the picture there. */
             if (engine_pick(e, engine_clock(e, uptime_ns()), &app.cur))
                 invalidate();
-        }
-        if (e->bitmap_subs && !app.warned_bitmap) {
-            app.warned_bitmap = true;
-            osd("Picture subtitles (PGS, DVD) are not shown yet.");
         }
         if (e->seek_failed) {
             e->seek_failed = false;

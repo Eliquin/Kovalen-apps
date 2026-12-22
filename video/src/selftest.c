@@ -20,7 +20,11 @@
  *      each is where it should be), and plays out its end;
  *   3. the subtitle tracks (mov_text, SRT and ASS in MKV, WebVTT): each
  *      chosen in turn shows "Hello from Kovalen." at 0.5 s; S goes
- *      through the tracks and off;
+ *      through the tracks and off; picture subtitles (K340): a PGS
+ *      display set built by hand, decoded, kept, cleared, drawn scaled
+ *      and between black bars, hostile rectangles left out, the list
+ *      bounded (no clips needed); with clips, PGS and DVD tracks shown
+ *      at 0.5 s and gone at 1.2 s;
  *   4. an .srt beside a copy of a clip (in /tmp), UTF-8 and then Latin-1:
  *      found, chosen, its text shown;
  *   5. every damaged clip in BADDIR, played as fast as it decodes: it
@@ -504,6 +508,312 @@ static void check_subtitle_tracks(const char *dir, const char *name, int expect)
     engine_close(&e);
 }
 
+/* ------------------------------------------- 3b. picture subtitles (K340) */
+
+/* A PGS display set built by hand (the HDMV segments as FFmpeg's pgssub
+ * reads them, without a .sup file's "PG" headers, as Matroska keeps
+ * them): on a 320 x 240 canvas, at (112, 190), a 96 x 24 white box with
+ * a 2-pixel black frame; colour 3 is half-transparent. `objects` 0: the
+ * empty set that clears the screen. */
+static size_t put16(uint8_t *p, unsigned v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; return 2; }
+
+static size_t segment(uint8_t *out, uint8_t type, const uint8_t *payload, size_t n)
+{
+    out[0] = type;
+    put16(out + 1, (unsigned)n);
+    memcpy(out + 3, payload, n);
+    return 3 + n;
+}
+
+/* One row of the box in PGS's run-length code. */
+static size_t pgs_row(uint8_t *p, int y)
+{
+    size_t n = 0;
+    bool edge = y < 2 || y >= 22;
+    if (edge) {                                     /* 96 of colour 2 */
+        p[n++] = 0; p[n++] = 0x80 | 0x40; p[n++] = 96; p[n++] = 2;
+    } else {
+        p[n++] = 2; p[n++] = 2;                     /* two single pixels */
+        p[n++] = 0; p[n++] = 0x80 | 0x40; p[n++] = 92 - 8; p[n++] = 1;
+        p[n++] = 0; p[n++] = 0x80 | 8; p[n++] = 3;  /* 8 of colour 3     */
+        p[n++] = 2; p[n++] = 2;
+    }
+    p[n++] = 0; p[n++] = 0;                         /* the line's end    */
+    return n;
+}
+
+static size_t pgs_display_set(uint8_t *out, int objects)
+{
+    uint8_t pl[1024];
+    size_t n = 0, at = 0;
+    /* Presentation: 320 x 240, epoch start (or normal for the clear). */
+    at = 0;
+    at += put16(pl + at, 320);
+    at += put16(pl + at, 240);
+    pl[at++] = 0x10;                                /* frame rate        */
+    at += put16(pl + at, objects ? 1 : 2);          /* composition number */
+    pl[at++] = objects ? 0x80 : 0x00;               /* epoch start       */
+    pl[at++] = 0;                                   /* no palette update */
+    pl[at++] = 0;                                   /* palette 0         */
+    pl[at++] = (uint8_t)objects;
+    if (objects) {
+        at += put16(pl + at, 0);                    /* object 0          */
+        pl[at++] = 0;                               /* window 0          */
+        pl[at++] = 0;                               /* not cropped       */
+        at += put16(pl + at, 112);
+        at += put16(pl + at, 190);
+    }
+    n += segment(out + n, 0x16, pl, at);
+    /* The window. */
+    at = 0;
+    pl[at++] = 1;
+    pl[at++] = 0;
+    at += put16(pl + at, 112);
+    at += put16(pl + at, 190);
+    at += put16(pl + at, 96);
+    at += put16(pl + at, 24);
+    n += segment(out + n, 0x17, pl, at);
+    if (objects) {
+        /* The palette: 1 white, 2 black, 3 white at half (Y, Cr, Cb, A). */
+        at = 0;
+        pl[at++] = 0;
+        pl[at++] = 0;
+        static const uint8_t colours[3][5] = { { 1, 235, 128, 128, 255 }, { 2, 16, 128, 128, 255 },
+                                               { 3, 235, 128, 128, 128 } };
+        for (int i = 0; i < 3; i++)
+            for (int k = 0; k < 5; k++)
+                pl[at++] = colours[i][k];
+        n += segment(out + n, 0x14, pl, at);
+        /* The object: its size and its rows. */
+        uint8_t rle[24 * 16];
+        size_t rn = 0;
+        for (int y = 0; y < 24; y++)
+            rn += pgs_row(rle + rn, y);
+        at = 0;
+        at += put16(pl + at, 0);                    /* object 0          */
+        pl[at++] = 0;                               /* version           */
+        pl[at++] = 0xC0;                            /* first and last    */
+        size_t data = rn + 4;
+        pl[at++] = (uint8_t)(data >> 16);
+        pl[at++] = (uint8_t)(data >> 8);
+        pl[at++] = (uint8_t)data;
+        at += put16(pl + at, 96);
+        at += put16(pl + at, 24);
+        memcpy(pl + at, rle, rn);
+        at += rn;
+        n += segment(out + n, 0x15, pl, at);
+    }
+    n += segment(out + n, 0x80, pl, 0);             /* the end           */
+    return n;
+}
+
+static int decode_pgs(AVCodecContext *c, const uint8_t *data, size_t size, int64_t pts,
+                      AVSubtitle *sub)
+{
+    AVPacket *pkt = av_packet_alloc();
+    if (pkt == NULL || av_new_packet(pkt, (int)size) < 0) {
+        av_packet_free(&pkt);
+        return -1;
+    }
+    memcpy(pkt->data, data, size);
+    pkt->pts = pkt->dts = pts;
+    int got = 0;
+    int err = avcodec_decode_subtitle2(c, sub, &got, pkt);
+    av_packet_free(&pkt);
+    return err < 0 ? -1 : got;
+}
+
+static uint32_t pixel(const struct gfx_surface *s, int x, int y)
+{
+    return s->pixels[(size_t)y * s->stride + x] & 0xFFFFFF;
+}
+
+static bool light(uint32_t p) { return ((p >> 16) & 0xFF) > 0xF0 && ((p >> 8) & 0xFF) > 0xF0 && (p & 0xFF) > 0xF0; }
+static bool dark(uint32_t p)  { return ((p >> 16) & 0xFF) < 0x18 && ((p >> 8) & 0xFF) < 0x18 && (p & 0xFF) < 0x18; }
+
+static void check_bitmap_subtitles(void)
+{
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_HDMV_PGS_SUBTITLE);
+    CHECK(codec != NULL, "the PGS decoder is built in");
+    CHECK(avcodec_find_decoder(AV_CODEC_ID_DVD_SUBTITLE) != NULL, "the DVD decoder is built in");
+    if (codec == NULL)
+        return;
+    AVCodecContext *c = avcodec_alloc_context3(codec);
+    if (c == NULL || avcodec_open2(c, codec, NULL) < 0) {
+        CHECK(false, "the PGS decoder opens");
+        avcodec_free_context(&c);
+        return;
+    }
+    c->pkt_timebase = (AVRational){ 1, 1000 };
+    static uint8_t set[4096];
+    size_t n = pgs_display_set(set, 1);
+    AVSubtitle sub;
+    memset(&sub, 0, sizeof sub);
+    int got = decode_pgs(c, set, n, 1000, &sub);
+    CHECK(got == 1 && sub.num_rects == 1, "PGS: one picture (%d, %u rects)", got, sub.num_rects);
+    struct bitmap_sub b;
+    memset(&b, 0, sizeof b);
+    if (got == 1 && sub.num_rects == 1) {
+        const AVSubtitleRect *r = sub.rects[0];
+        CHECK(r->x == 112 && r->y == 190 && r->w == 96 && r->h == 24,
+              "PGS: at %d,%d, %dx%d", r->x, r->y, r->w, r->h);
+        CHECK(bitmap_from_avsub(&sub, c->width, c->height, 0, 0, 1.0, NAN, &b) == 1,
+              "PGS: kept");
+        CHECK(b.canvas_w == 320 && b.canvas_h == 240, "PGS: its canvas %dx%d", b.canvas_w,
+              b.canvas_h);
+    }
+    avsubtitle_free(&sub);
+    /* Cut short, then damaged: nothing breaks, nothing shown. */
+    for (size_t cut = 1; cut < n; cut += 37) {
+        memset(&sub, 0, sizeof sub);
+        if (decode_pgs(c, set, cut, 1500, &sub) > 0)
+            avsubtitle_free(&sub);
+    }
+    avcodec_flush_buffers(c);
+    memset(&sub, 0, sizeof sub);
+    n = pgs_display_set(set, 0);
+    got = decode_pgs(c, set, n, 2500, &sub);
+    struct bitmap_sub clear;
+    CHECK(got == 1 && bitmap_from_avsub(&sub, c->width, c->height, 0, 0, 2.5, NAN, &clear) == 0,
+          "PGS: the empty set clears (%d)", got);
+    avsubtitle_free(&sub);
+    avcodec_free_context(&c);
+
+    /* The list: shown from its start until the next one. */
+    struct bitmap_list l;
+    memset(&l, 0, sizeof l);
+    struct bitmap_sub copy;
+    memset(&copy, 0, sizeof copy);
+    CHECK(b.count == 0 || bitmap_sub_copy(&copy, &b) == 0, "a copy");
+    CHECK(bitmap_list_add(&l, &b) && b.count == 0, "added (and taken)");
+    const struct bitmap_sub *at = bitmap_list_at(&l, 1.5);
+    CHECK(at != NULL && at->id != 0, "shown at 1.5 s");
+    CHECK(bitmap_list_at(&l, 0.9) == NULL, "not before its start");
+    CHECK(bitmap_list_at(&l, 20.0) != NULL && bitmap_list_at(&l, 40.0) == NULL,
+          "no end and nothing after it: 30 s at most");
+    CHECK(bitmap_list_add(&l, &clear), "the clear one");
+    CHECK(bitmap_list_at(&l, 2.4) != NULL && bitmap_list_at(&l, 2.6) == NULL,
+          "cleared at 2.5 s");
+    CHECK(l.count == 1, "a clear one is not kept: %zu", l.count);
+
+    /* Drawn over a blue picture twice its size (640 x 480): white inside,
+     * the black frame, half white over blue, the rest untouched. */
+    static uint32_t pixels[640 * 480];
+    for (size_t i = 0; i < 640 * 480; i++)
+        pixels[i] = 0x000080;
+    struct gfx_surface s;
+    gfx_surface_init(&s, pixels, 640, 480, 640);
+    struct bitmap_cache cache;
+    memset(&cache, 0, sizeof cache);
+    draw_bitmap_subtitle(&s, 0, 0, 640, 480, &copy, &cache);
+    CHECK(light(pixel(&s, 2 * 150, 2 * 202)), "white inside: %06x", pixel(&s, 300, 404));
+    CHECK(dark(pixel(&s, 2 * 112 + 1, 2 * 202)), "the black frame: %06x", pixel(&s, 225, 404));
+    uint32_t half = pixel(&s, 2 * (112 + 2 + 84 + 4), 2 * 202);
+    CHECK(((half >> 16) & 0xFF) > 0x60 && ((half >> 16) & 0xFF) < 0xA0 && (half & 0xFF) > 0xA0,
+          "half white over blue: %06x", half);
+    CHECK(pixel(&s, 100, 100) == 0x000080 && pixel(&s, 2 * 112 - 3, 2 * 202) == 0x000080,
+          "outside it: untouched");
+    /* Between black bars (a 640 x 360 picture at y 60): it moves with it. */
+    for (size_t i = 0; i < 640 * 480; i++)
+        pixels[i] = 0x000080;
+    draw_bitmap_subtitle(&s, 0, 60, 640, 360, &copy, &cache);
+    CHECK(light(pixel(&s, 300, 60 + 202 * 360 / 240)), "on a letterboxed picture");
+    CHECK(pixel(&s, 300, 2 * 202) == 0x000080, "not where the full-height one was");
+    bitmap_cache_free(&cache);
+
+    /* Hostile rectangles are left out: off the canvas, no colours, too big. */
+    AVSubtitleRect bad = { 0 };
+    AVSubtitleRect *rects[1] = { &bad };
+    AVSubtitle hand = { .num_rects = 1, .rects = rects };
+    static uint8_t idx[16 * 16];
+    static uint32_t pal[4] = { 0, 0xFFFFFFFF, 0, 0 };
+    bad.type = SUBTITLE_BITMAP;
+    bad.data[0] = idx;
+    bad.data[1] = (uint8_t *)pal;
+    bad.linesize[0] = 16;
+    bad.w = 16; bad.h = 16; bad.nb_colors = 4;
+    bad.x = 310; bad.y = 0;
+    struct bitmap_sub h;
+    CHECK(bitmap_from_avsub(&hand, 320, 240, 0, 0, 0, NAN, &h) == 0, "off the canvas: out");
+    bad.x = 0; bad.nb_colors = 0;
+    CHECK(bitmap_from_avsub(&hand, 320, 240, 0, 0, 0, NAN, &h) == 0, "no colours: out");
+    bad.nb_colors = 4; bad.linesize[0] = 8;
+    CHECK(bitmap_from_avsub(&hand, 320, 240, 0, 0, 0, NAN, &h) == 0, "rows too short: out");
+    bad.linesize[0] = 16;
+    CHECK(bitmap_from_avsub(&hand, 0, 0, 0, 0, 0, NAN, &h) < 0, "no canvas at all: refused");
+    CHECK(bitmap_from_avsub(&hand, 0, 0, 320, 240, 0, NAN, &h) == 1 && h.canvas_w == 320,
+          "no canvas of its own: the film's");
+    bitmap_sub_free(&h);
+    /* Bounded: at most VIDEO_BITMAPS_MAX kept, the oldest going. */
+    for (int i = 0; i < VIDEO_BITMAPS_MAX + 10; i++) {
+        if (bitmap_from_avsub(&hand, 320, 240, 0, 0, 10.0 + i, NAN, &h) == 1)
+            bitmap_list_add(&l, &h);
+        bitmap_sub_free(&h);
+    }
+    CHECK(l.count == VIDEO_BITMAPS_MAX, "kept: %zu", l.count);
+    CHECK(bitmap_list_at(&l, 10.0 + VIDEO_BITMAPS_MAX + 9.5) != NULL &&
+          bitmap_list_at(&l, 10.5) == NULL, "the newest kept, the oldest gone");
+    bitmap_list_free(&l);
+    bitmap_sub_free(&copy);
+}
+
+/* A clip with a picture subtitle track (tests/make-video-clips.py: the
+ * box above, from 0.2 s to 0.9 s): chosen, it is shown at 0.5 s and gone
+ * at 1.2 s. */
+static void check_bitmap_clip(const char *dir, const char *name)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        printf("video selftest: %s not made (the build machine's ffmpeg): skipped\n", name);
+        return;
+    }
+    struct engine e;
+    struct engine_options opt = { .volume = 0, .muted = true };
+    char why[256];
+    if (engine_open(&e, path, &opt, false, why, sizeof why) < 0) {
+        CHECK(false, "%s opens: %s", name, why);
+        return;
+    }
+    CHECK(e.sub_count == 1 && strstr(e.sub_tracks[0].label, "pictures") != NULL,
+          "%s: one picture track (%d)", name, e.sub_count);
+    if (e.sub_count >= 1)
+        engine_choose_subtitle(&e, e.sub_tracks[0].index);
+    struct picture cur = { 0 };
+    struct bitmap_sub b;
+    memset(&b, 0, sizeof b);
+    uint64_t id = 0;
+    bool shown = false, gone = false;
+    engine_seek(&e, 0.0);
+    double limit = seconds_now() + WAIT_LIMIT_MS / 1000.0;
+    while (seconds_now() < limit && !gone) {
+        double clock = engine_clock(&e, uptime_ns());
+        engine_pick(&e, clock, &cur);
+        if (!engine_waiting(&e)) {
+            double t = clock - e.start;
+            uint64_t now = engine_bitmap_subtitle(&e, clock, id, &b);
+            if (now != 0) {
+                id = now;
+                if (t >= 0.4 && t <= 0.8 && b.count == 1 && b.rects[0].w >= 90 &&
+                    b.rects[0].w <= 100 && b.rects[0].h >= 20 && b.rects[0].h <= 28)
+                    shown = true;
+            }
+            if (t >= 1.2) {
+                gone = now == 0;
+                break;
+            }
+        }
+        nap_ms(4);
+    }
+    CHECK(shown, "%s: the picture subtitle at 0.5 s (%u rects, %dx%d)", name, b.count,
+          b.count ? b.rects[0].w : 0, b.count ? b.rects[0].h : 0);
+    CHECK(gone, "%s: gone at 1.2 s", name);
+    bitmap_sub_free(&b);
+    picture_release(&cur);
+    engine_close(&e);
+}
+
 /* ------------------------------------------------------- 4. the .srt file */
 
 static bool copy_file(const char *from, const char *to)
@@ -921,6 +1231,7 @@ int video_selftest(int argc, char **argv)
     check_speed_parts();
     check_resume_key();
     check_chooser_request();
+    check_bitmap_subtitles();
 
     char list_path[1024];
     snprintf(list_path, sizeof list_path, "%s/list.txt", av);
@@ -942,6 +1253,8 @@ int video_selftest(int argc, char **argv)
         check_subtitle_tracks(av, "h264-aac-movtext.mp4", 1);
         check_subtitle_tracks(av, "h264-ac3-srt-ass.mkv", 2);
         check_subtitle_tracks(av, "vp8-vorbis-webvtt.webm", 1);
+        check_bitmap_clip(av, "h264-aac-pgs.mkv");
+        check_bitmap_clip(av, "h264-aac-dvdsub.mkv");
         check_external_srt(av);
         check_damaged(bad);
     }

@@ -13,6 +13,7 @@
  *               map from the sound stream's frames to media time
  *   subs.c      subtitles: text out of SRT/ASS/WebVTT/mov_text, an
  *               external .srt beside the file (UTF-8, or Latin-1)
+ *   bitmap.c    picture subtitles (PGS, DVD): kept, found, drawn scaled
  *   view.c      drawing: the picture scaled into the window's frame by
  *               libswscale, black bars, subtitles, the controls
  *   resume.c    the key a film's place is remembered under
@@ -89,6 +90,65 @@ bool sub_sidecar_path(const char *video, char *out, size_t size);
 void sub_plain_text(const char *ass, bool is_ass, char *out, size_t size);
 /* Valid UTF-8? */
 bool sub_utf8_valid(const char *s, size_t n);
+
+/* bitmap.c: picture subtitles (PGS, DVD; K340). A subtitle is up to
+ * VIDEO_BITMAP_RECTS paletted rectangles on a canvas (PGS: the film's
+ * size; a DVD's 720 x 480/576), shown from `start` to `end` (NAN: until
+ * the next one, at most 30 s). Bounded: the list keeps at most
+ * VIDEO_BITMAPS_MAX of them and VIDEO_BITMAP_BYTES in all. */
+#define VIDEO_BITMAP_RECTS  8
+#define VIDEO_BITMAP_PIXELS (4u << 20)      /* one subtitle's pixels, at most    */
+#define VIDEO_BITMAPS_MAX   64
+#define VIDEO_BITMAP_BYTES  (32u << 20)
+
+struct bitmap_rect {
+    int32_t  x, y, w, h;                    /* on the canvas                      */
+    uint8_t *pixels;                        /* w x h palette indices              */
+    uint32_t palette[256];                  /* 0xAARRGGBB; past its colours: 0    */
+};
+
+struct bitmap_sub {
+    double   start, end;                    /* media seconds; end NAN: open       */
+    uint64_t id;                            /* the list's number for it (0: none) */
+    int32_t  canvas_w, canvas_h;
+    uint32_t count;
+    struct bitmap_rect rects[VIDEO_BITMAP_RECTS];
+};
+
+struct bitmap_list {
+    struct bitmap_sub *items;               /* by start                           */
+    size_t   count, capacity, bytes;
+    uint64_t next_id;
+};
+
+/* The window's copy, scaled for the picture's size (main thread). */
+struct bitmap_cache {
+    bool     valid;
+    uint64_t id;
+    int32_t  pw, ph;
+    uint32_t count;
+    uint32_t *scaled[VIDEO_BITMAP_RECTS];   /* premultiplied 0xAARRGGBB           */
+    struct gfx_rect place[VIDEO_BITMAP_RECTS];  /* in the picture                 */
+};
+
+/* A decoded AVSubtitle's bitmap rectangles, copied and checked; the
+ * canvas the decoder's (canvas_w x canvas_h), else the film's. The
+ * number of rectangles kept (0: a subtitle that clears), or -1 (no
+ * memory, no canvas). */
+int  bitmap_from_avsub(const AVSubtitle *s, int canvas_w, int canvas_h, int video_w, int video_h,
+                       double start, double end, struct bitmap_sub *out);
+int  bitmap_sub_copy(struct bitmap_sub *dst, const struct bitmap_sub *src);
+void bitmap_sub_free(struct bitmap_sub *b);
+/* Takes `b` (it is emptied either way); ends the earlier ones at its
+ * start. False when it could not be kept (no memory, too large). */
+bool bitmap_list_add(struct bitmap_list *l, struct bitmap_sub *b);
+const struct bitmap_sub *bitmap_list_at(const struct bitmap_list *l, double t);
+void bitmap_list_clear(struct bitmap_list *l);
+void bitmap_list_free(struct bitmap_list *l);
+/* Blend `b` over the picture shown at (px, py), pw x ph, of surface `s`. */
+void draw_bitmap_subtitle(struct gfx_surface *s, int32_t px, int32_t py, int32_t pw, int32_t ph,
+                          const struct bitmap_sub *b, struct bitmap_cache *c);
+void bitmap_cache_free(struct bitmap_cache *c);
 
 /* resume.c: the key a film's place is remembered under (its size and a
  * hash of both ends, so it survives a move or rename): "id:SIZE:HASH",
@@ -251,7 +311,7 @@ struct engine {
     int              audio_index;       /* the sound track playing (-1: none)       */
     int              sub_choice;        /* stream, SUB_OFF or SUB_EXTERNAL          */
     struct sub_list  subs;              /* decoded from the file's track            */
-    bool             bitmap_subs;       /* the chosen track is pictures (not shown) */
+    struct bitmap_list bitmaps;         /* ... when it is pictures (PGS, DVD)       */
     bool             read_eof, video_eof, audio_eof;
     bool             seek_failed;       /* the last seek didn't work                */
     long             decoded, dropped, decode_errors;
@@ -313,6 +373,10 @@ void engine_next_subtitle(struct engine *e, char *out, size_t size);
 void engine_choose_subtitle(struct engine *e, int choice);
 /* The subtitle text on at media time t (0: none). */
 size_t engine_subtitle(struct engine *e, double t, char *out, size_t size);
+/* The picture subtitle shown at `t` (a bitmap track chosen): its id, 0
+ * none. When it is not `have` (the id of what *out holds), *out gets a
+ * copy of it (and 0 is returned when there is no memory for one). */
+uint64_t engine_bitmap_subtitle(struct engine *e, double t, uint64_t have, struct bitmap_sub *out);
 /* Everything played: the last picture taken and the sound heard. */
 bool engine_ended(struct engine *e);
 /* Why the file stopped before its end, with the sentence for the person
