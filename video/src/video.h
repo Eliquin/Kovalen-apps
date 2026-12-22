@@ -15,6 +15,7 @@
  *               external .srt beside the file (UTF-8, or Latin-1)
  *   view.c      drawing: the picture scaled into the window's frame by
  *               libswscale, black bars, subtitles, the controls
+ *   resume.c    the key a film's place is remembered under
  *   main.c      the window, the keys and the mouse, settings, resume
  *   selftest.c  video --selftest (headless) and video --bench FILE
  *
@@ -88,6 +89,14 @@ bool sub_sidecar_path(const char *video, char *out, size_t size);
 void sub_plain_text(const char *ass, bool is_ass, char *out, size_t size);
 /* Valid UTF-8? */
 bool sub_utf8_valid(const char *s, size_t n);
+
+/* resume.c: the key a film's place is remembered under (its size and a
+ * hash of both ends, so it survives a move or rename): "id:SIZE:HASH",
+ * false (and "") when the file can't be read. resume_find: the entry
+ * that is `key`, or an old path entry equal to `path`; -1 none. */
+#define RESUME_KEY_MAX      48
+bool resume_key(const char *path, char *out, size_t size);
+long resume_find(const char *const *entries, size_t count, const char *key, const char *path);
 
 /* --------------------------------------------------------------- stretch.c */
 

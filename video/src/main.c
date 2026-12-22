@@ -65,7 +65,8 @@
  * window's size, the volume and mute (the player's own stream: the
  * system's volume is the panel's), the scaler, and where the last few
  * files were stopped - opening one again goes on from there (Home starts
- * it over).
+ * it over), even after the file was moved or renamed (resume.c: it is
+ * known by its size and both ends).
  *
  * HOW: a Kovalen app (Kovalen-apps, video/; built against Kovalen's app
  * SDK, docs/APPS-SDK.md there: Kovalen's window, drawing and sound
@@ -144,6 +145,7 @@ static struct {
     bool              loaded;                       /* a file is open            */
     struct engine     engine;
     char              path[1024];
+    char              key[RESUME_KEY_MAX];          /* resume.c; "" unreadable   */
     char              error[320];                   /* shown instead of a picture */
     struct picture    cur;
     struct scaler     scaler;
@@ -232,16 +234,16 @@ static void save_volume(void)
         settings_set_bool(app.prefs, "player", "muted", app.muted);
 }
 
-/* Where `path` was stopped (0: from the start). */
-static double resume_position(const char *path)
+/* Where the file was stopped (0: from the start): looked up by its key
+ * (resume.c: it survives a move or rename), or by the path an older
+ * player kept. */
+static double resume_position(const char *path, const char *key)
 {
     const char *files[RESUME_MAX], *positions[RESUME_MAX];
     size_t n = settings_get_list(app.prefs, "resume", "files", files, RESUME_MAX);
     size_t m = settings_get_list(app.prefs, "resume", "positions", positions, RESUME_MAX);
-    for (size_t i = 0; i < n && i < m; i++)
-        if (strcmp(files[i], path) == 0)
-            return atof(positions[i]);
-    return 0;
+    long i = resume_find(files, n < m ? n : m, key, path);
+    return i < 0 ? 0 : atof(positions[i]);
 }
 
 /* Remember where the open file is (or forget it, near either end). */
@@ -262,15 +264,19 @@ static void remember_position(void)
     static char keep_files[RESUME_MAX][1024], keep_pos[RESUME_MAX][24];
     const char *new_files[RESUME_MAX], *new_pos[RESUME_MAX];
     size_t count = 0;
+    /* Its key, or its path when the file could not be read for one when
+     * it was opened (it played all the same). */
+    const char *me = app.key[0] ? app.key : app.path;
     if (keep) {
-        snprintf(keep_files[0], sizeof keep_files[0], "%s", app.path);
+        snprintf(keep_files[0], sizeof keep_files[0], "%s", me);
         snprintf(keep_pos[0], sizeof keep_pos[0], "%.1f", at);
         new_files[0] = keep_files[0];
         new_pos[0] = keep_pos[0];
         count = 1;
     }
     for (size_t i = 0; i < n && count < RESUME_MAX; i++) {
-        if (strcmp(files[i], app.path) == 0)
+        /* Itself, by key or by an older entry's path: dropped. */
+        if (resume_find(&files[i], 1, app.key, app.path) == 0)
             continue;
         snprintf(keep_files[count], sizeof keep_files[count], "%s", files[i]);
         snprintf(keep_pos[count], sizeof keep_pos[count], "%s", positions[i]);
@@ -321,6 +327,7 @@ static void open_file(const char *path)
     app.paused = false;
     app.warned_bitmap = false;
     app.stopped[0] = '\0';
+    app.key[0] = '\0';
     struct engine_options opt = { .volume = app.volume, .muted = app.muted,
                                   .speed = app.speed_tenths / 10.0 };
     char why[256];
@@ -336,7 +343,9 @@ static void open_file(const char *path)
         else if (e->sub_choice == SUB_EXTERNAL)
             osd("Subtitles: %s%s", base_name(path), e->external_latin1 ? " (.srt, Latin-1)"
                                                                        : " (.srt)");
-        double at = app.test ? 0 : resume_position(path);
+        if (app.test || !resume_key(path, app.key, sizeof app.key))
+            app.key[0] = '\0';
+        double at = app.test ? 0 : resume_position(path, app.key);
         if (at >= RESUME_MIN_S && (e->duration <= 0 || at < e->duration - RESUME_MIN_S)) {
             engine_seek(e, at);
             char t[24];

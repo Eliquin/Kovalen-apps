@@ -8,7 +8,9 @@
  * stream muted: no sound card is needed - without one the kernel's null
  * output keeps the clock), only nobody looks at the pictures.
  *   1. subtitles without files: SRT (UTF-8, a byte-order mark, Latin-1,
- *      tags), ASS lines' styling, the .srt beside a file, overlaps;
+ *      tags), ASS lines' styling, the .srt beside a file, overlaps; the
+ *      resume key (resume.c) of files it writes: kept over a rename,
+ *      different for different content, none for a missing file;
  *   2. every clip of AVDIR/list.txt: opens (or, for the subtitle-only
  *      files, is refused with a sentence), plays a second on the sound
  *      clock - pictures come in order, scaled to BGRX by libswscale (8-
@@ -564,6 +566,62 @@ static void check_external_srt(const char *dir)
     rmdir(TMP_DIR);
 }
 
+/* ------------------------------------------------ 1b. the resume key */
+
+/* resume.c (K346): a film's place is kept under a key of its size and
+ * both ends, so a rename or move keeps it; a changed file does not match;
+ * an old path entry still does. Files of its own, in /tmp. */
+static bool write_pattern(const char *path, size_t size, unsigned seed)
+{
+    FILE *f = fopen(path, "wb");
+    if (f == NULL)
+        return false;
+    bool ok = true;
+    for (size_t i = 0; i < size && ok; i++)
+        ok = fputc((int)((i * 131 + seed) & 0xFF), f) != EOF;
+    return fclose(f) == 0 && ok;
+}
+
+static void check_resume_key(void)
+{
+    mkdir(TMP_DIR, 0755);
+    char a[RESUME_KEY_MAX], b[RESUME_KEY_MAX], c[RESUME_KEY_MAX];
+    /* Over two 64 KiB parts (a middle that is not read), and a small one. */
+    bool wrote = write_pattern(TMP_DIR "/film.mkv", 300000, 7) &&
+                 write_pattern(TMP_DIR "/other.mkv", 300000, 8) &&
+                 write_pattern(TMP_DIR "/small.ts", 1000, 7);
+    CHECK(wrote, "resume key: wrote its files");
+    if (!wrote)
+        goto out;
+    CHECK(resume_key(TMP_DIR "/film.mkv", a, sizeof a) && strncmp(a, "id:300000:", 10) == 0,
+          "resume key: \"%s\"", a);
+    CHECK(rename(TMP_DIR "/film.mkv", TMP_DIR "/Renamed film.mkv") == 0, "renamed");
+    CHECK(resume_key(TMP_DIR "/Renamed film.mkv", b, sizeof b) && strcmp(a, b) == 0,
+          "resume key: the same after a rename (%s, %s)", a, b);
+    CHECK(resume_key(TMP_DIR "/other.mkv", c, sizeof c) && strcmp(a, c) != 0,
+          "resume key: another file of the same size differs");
+    CHECK(resume_key(TMP_DIR "/small.ts", c, sizeof c) && strncmp(c, "id:1000:", 8) == 0,
+          "resume key of a small file: \"%s\"", c);
+    CHECK(!resume_key(TMP_DIR "/missing.mkv", c, sizeof c) && c[0] == '\0',
+          "resume key: none for a missing file");
+    CHECK(!resume_key(TMP_DIR, c, sizeof c), "resume key: none for a folder");
+    CHECK(!resume_key(TMP_DIR "/other.mkv", c, 10) && c[0] == '\0',
+          "resume key: none when it does not fit");
+    const char *entries[3] = { "/disk/Films/Old.mkv", b, "id:5:0000000000000005" };
+    CHECK(resume_find(entries, 3, a, "/elsewhere/x.mkv") == 1, "found by key");
+    CHECK(resume_find(entries, 3, "", "/disk/Films/Old.mkv") == 0, "an old path entry");
+    CHECK(resume_find(entries, 3, "id:1:1", "/disk/Films/New.mkv") == -1, "not there");
+    /* A key never matches as a path, nor a path as a key. */
+    CHECK(resume_find(entries, 3, "/disk/Films/Old.mkv", "id:5:0000000000000005") == -1,
+          "keys and paths kept apart");
+out:
+    remove(TMP_DIR "/film.mkv");
+    remove(TMP_DIR "/Renamed film.mkv");
+    remove(TMP_DIR "/other.mkv");
+    remove(TMP_DIR "/small.ts");
+    rmdir(TMP_DIR);
+}
+
 /* --------------------------------------------------------- 5. damaged clips */
 
 static void check_damaged(const char *dir)
@@ -823,6 +881,7 @@ int video_selftest(int argc, char **argv)
     printf("video selftest: %d processors\n", av_cpu_count());
     check_subtitle_parsing();
     check_speed_parts();
+    check_resume_key();
 
     char list_path[1024];
     snprintf(list_path, sizeof list_path, "%s/list.txt", av);
