@@ -41,6 +41,10 @@
  * FILE.srt beside FILE (UTF-8 or Latin-1), shown at the bottom, outlined;
  * picture subtitles (PGS, DVD) are not shown yet.
  *
+ * OPENING: "Open..." and Ctrl+O show the system's file chooser (wm.h
+ * wm_choose), starting in the open film's folder; with no desktop to ask
+ * (the player has the whole screen) a field for the file's path instead.
+ *
  * THE WINDOW: the picture, as large as fits with its shape kept (black
  * bars). Moving the mouse shows the controls at the bottom - play/pause,
  * the seek bar (click or drag), the time, mute and volume, full screen -
@@ -740,7 +744,9 @@ static void present(uint64_t at_ns)
 
 /* --------------------------------------------------------------- events */
 
-static void open_dialog(void)
+/* The typed-path dialog: used when there is no system chooser (no
+ * desktop: the player has the whole screen) or it can't be shown. */
+static void typed_dialog(const char *problem)
 {
     char start[1024] = "/disk/";
     if (app.path[0]) {
@@ -750,9 +756,91 @@ static void open_dialog(void)
             slash[1] = '\0';
     }
     look_edit_init(&app.field, app.field_text, sizeof app.field_text, 0, start);
-    app.problem[0] = '\0';
+    snprintf(app.problem, sizeof app.problem, "%s", problem != NULL ? problem : "");
     app.dialog = true;
     invalidate();
+}
+
+/*
+ * "Open..." and Ctrl+O ask the system's file chooser (Kovalen's TK5a,
+ * wm.h wm_choose; K341): the desktop starts it in a window of its own and
+ * answers with WM_EVENT_CHOSEN (chosen() below). It starts in the open
+ * film's folder, else where the player last chose, and offers the
+ * containers the player knows. One request at a time.
+ */
+#define CHOOSER_TYPES "mkv mp4 m4v mov avi webm ts m2ts mts mpg mpeg ogv flv"
+
+static uint32_t choose_request;                     /* the one open, or 0 */
+static uint32_t choose_next = 1;
+
+const char *chooser_types(void)
+{
+    return CHOOSER_TYPES;
+}
+
+void chooser_start(const char *path, char *out, size_t size)
+{
+    if (size == 0)
+        return;
+    out[0] = '\0';
+    const char *slash = path != NULL && path[0] == '/' ? strrchr(path, '/') : NULL;
+    if (slash == NULL)
+        return;                                     /* the chooser's own place */
+    size_t n = slash == path ? 1 : (size_t)(slash - path);  /* "/a.mkv": "/" */
+    if (n >= size)
+        return;                                     /* too long: its own place */
+    memcpy(out, path, n);
+    out[n] = '\0';
+}
+
+static void open_dialog(void)
+{
+    if (choose_request != 0 || app.dialog)
+        return;                                     /* it is up already   */
+    char folder[1024];
+    chooser_start(app.path, folder, sizeof folder);
+    uint32_t request = choose_next++;
+    if (choose_next == 0)
+        choose_next = 1;
+    int err = wm_choose(app.window, request, WM_CHOOSE_OPEN, folder[0] ? folder : NULL, NULL,
+                        CHOOSER_TYPES);
+    if (err == -ENOSYS) {
+        typed_dialog(NULL);
+        return;
+    }
+    if (err < 0) {
+        char problem[200];
+        snprintf(problem, sizeof problem, "The file chooser can't be shown (%s): type the path.",
+                 error_name(-err));
+        typed_dialog(problem);
+        return;
+    }
+    choose_request = request;
+}
+
+/* The chooser answered. The handle it gives (the file, opened for
+ * reading) is closed: FFmpeg reads the film by its path, and the .srt
+ * beside it is found by that path too. */
+static void chosen(const struct wm_choose_info *c)
+{
+    if (c->handle >= 0)
+        handle_close(c->handle);
+    if (choose_request == 0 || c->request != choose_request || c->mode != WM_CHOOSE_OPEN)
+        return;                                     /* not ours           */
+    choose_request = 0;
+    if (c->status == -ECANCELED)
+        return;
+    if (c->status != 0) {
+        osd("The file chooser failed: %s", error_name(-c->status));
+        return;
+    }
+    char path[1024];
+    if (c->path == NULL || c->path[0] != '/' ||
+        (size_t)snprintf(path, sizeof path, "%s", c->path) >= sizeof path) {
+        osd("The chosen file's path is too long to open.");
+        return;
+    }
+    open_file(path);
 }
 
 static void dialog_accept(void)
@@ -1107,6 +1195,9 @@ static int run_window(const char *file)
                 break;
             case WM_EVENT_POINTER:
                 on_pointer(&ev.input);
+                break;
+            case WM_EVENT_CHOSEN:
+                chosen(&ev.choose);
                 break;
             case WM_EVENT_FRAME: {
                 app.frame_wanted = false;

@@ -98,6 +98,13 @@ bool sub_utf8_valid(const char *s, size_t n);
 bool resume_key(const char *path, char *out, size_t size);
 long resume_find(const char *const *entries, size_t count, const char *key, const char *path);
 
+/* main.c: "Open..." asks the system's file chooser (K341). The name
+ * endings it offers, and the folder it starts in for the open film's
+ * `path` ("" when none: the chooser's own place, where this program last
+ * chose; also when it would not fit in `size`). */
+const char *chooser_types(void);
+void chooser_start(const char *path, char *out, size_t size);
+
 /* --------------------------------------------------------------- stretch.c */
 
 #define STRETCH_N           1024        /* a window: 21 ms                          */

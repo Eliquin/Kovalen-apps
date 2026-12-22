@@ -10,7 +10,8 @@
  *   1. subtitles without files: SRT (UTF-8, a byte-order mark, Latin-1,
  *      tags), ASS lines' styling, the .srt beside a file, overlaps; the
  *      resume key (resume.c) of files it writes: kept over a rename,
- *      different for different content, none for a missing file;
+ *      different for different content, none for a missing file; the
+ *      file chooser's request as the desktop checks it, and its folder;
  *   2. every clip of AVDIR/list.txt: opens (or, for the subtitle-only
  *      files, is refused with a sentence), plays a second on the sound
  *      clock - pictures come in order, scaled to BGRX by libswscale (8-
@@ -66,6 +67,7 @@
 #include "video.h"
 #include "kovalen.h"
 #include "wm/wm.h"
+#include "wm/choose.h"
 
 #define AV_DIR_DEFAULT  "/disk/Kovalen/av"
 #define BAD_DIR_DEFAULT "/disk/Kovalen/avbad"
@@ -622,6 +624,42 @@ out:
     rmdir(TMP_DIR);
 }
 
+/* --------------------------------------------- 1c. the file chooser */
+
+/* K341: "Open..." asks the system's chooser. The request itself is
+ * checked by the same code the desktop checks it with (wm/choose.c), so
+ * a name ending the desktop would refuse fails here, not on the Legion;
+ * and the folder it starts in. (The chooser's window, driven with keys,
+ * is Kovalen's desktop_chooser_test.c; the player's use of it is a check
+ * on the desktop by hand: docs in the K341 row.) */
+static void check_chooser_request(void)
+{
+    struct wm_choose m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_CHOOSE;
+    m.request = 1;
+    m.mode = WM_CHOOSE_OPEN;
+    size_t n = strlen(chooser_types());
+    CHECK(n < sizeof m.types, "the chooser's types fit: %zu bytes", n);
+    if (n < sizeof m.types)
+        memcpy(m.types, chooser_types(), n + 1);
+    CHECK(wm_choose_fields_ok(&m), "the desktop takes the chooser's request (\"%s\")",
+          chooser_types());
+    CHECK(strstr(chooser_types(), "mkv") != NULL && strstr(chooser_types(), "m2ts") != NULL,
+          "it offers the films");
+    char folder[64];
+    chooser_start("/disk/Films/A film.mkv", folder, sizeof folder);
+    CHECK(strcmp(folder, "/disk/Films") == 0, "starts in the film's folder: \"%s\"", folder);
+    chooser_start("/a.mkv", folder, sizeof folder);
+    CHECK(strcmp(folder, "/") == 0, "a film at the root: \"%s\"", folder);
+    chooser_start("", folder, sizeof folder);
+    CHECK(folder[0] == '\0', "no film: the chooser's own place");
+    chooser_start("relative.mkv", folder, sizeof folder);
+    CHECK(folder[0] == '\0', "a relative path: the chooser's own place");
+    chooser_start("/disk/a-folder-name-longer-than-sixteen/x.mkv", folder, 16);
+    CHECK(folder[0] == '\0', "a folder too long to hold: the chooser's own place");
+}
+
 /* --------------------------------------------------------- 5. damaged clips */
 
 static void check_damaged(const char *dir)
@@ -882,6 +920,7 @@ int video_selftest(int argc, char **argv)
     check_subtitle_parsing();
     check_speed_parts();
     check_resume_key();
+    check_chooser_request();
 
     char list_path[1024];
     snprintf(list_path, sizeof list_path, "%s/list.txt", av);
