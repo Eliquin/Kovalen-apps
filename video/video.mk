@@ -51,3 +51,72 @@ video: $(BUILD)/video.kapp
 
 test-video: $(BUILD)/video.kapp
 	$(call test-run,video)
+
+# -----------------------------------------------------------------------------
+# Host fuzzing of the player's text from outside (video/fuzz/fuzz_text.c):
+# .srt files, subtitle tracks' text, file names and the typed Go to time.
+# Built with gcc (or clang), AddressSanitizer and UBSan, and Kovalen's own
+# coverage fuzzer driver (tools/fuzz/driver.c: libFuzzer's entry point,
+# without needing its runtime). subs.c and playlist.c use only the C
+# library, so they run here as they do on Kovalen.
+#
+#   make fuzz-video-quick   a few seconds, a fixed seed (repeatable)
+#   make fuzz-video         FUZZ_TIME seconds (default 300)
+#
+# Seeds are written by make (nothing binary in git): the first byte picks
+# the target (0 .srt, 1 ASS text, 2 plain text, 3 file names, 4 a time,
+# 5 the clean-up of outside text shown: titles, languages, chapters).
+# Crashes land in build/fuzz/crashes/video-text; replay one by giving it
+# to build/fuzz/fuzz-video-text as an argument.
+# -----------------------------------------------------------------------------
+FUZZ_VIDEO_CC   ?= gcc
+FUZZ_TIME       ?= 300
+FUZZ_VIDEO_BIN  := $(BUILD)/fuzz/fuzz-video-text
+FUZZ_VIDEO_SEED := $(BUILD)/fuzz/seeds-video
+FUZZ_VIDEO_SAN  := -fsanitize=address,undefined -fno-sanitize-recover=all
+FUZZ_VIDEO_COV  := $(if $(findstring clang,$(shell $(FUZZ_VIDEO_CC) --version 2>/dev/null | head -n 1)),\
+                     -fsanitize-coverage=trace-pc-guard,-fsanitize-coverage=trace-pc)
+FUZZ_VIDEO_INC  := $(FFMPEG_CFLAGS) -idirafter $(KOVALEN)/user/include -idirafter $(KOVALEN)/user \
+                   -idirafter $(KOVALEN)/src
+
+$(BUILD)/fuzz/obj/video-driver.o: $(KOVALEN)/tools/fuzz/driver.c video/video.mk
+	@mkdir -p $(dir $@)
+	@$(FUZZ_VIDEO_CC) -g -O1 -std=gnu11 -D_GNU_SOURCE $(FUZZ_VIDEO_SAN) -c $< -o $@
+
+$(FUZZ_VIDEO_BIN): video/fuzz/fuzz_text.c video/src/subs.c video/src/playlist.c video/src/video.h \
+                   video/src/ui.h $(BUILD)/fuzz/obj/video-driver.o video/video.mk
+	@echo "  CC     $@ (host, sanitizers)"
+	@mkdir -p $(dir $@)
+	@$(FUZZ_VIDEO_CC) -g -O1 -std=gnu11 -D_GNU_SOURCE $(FUZZ_VIDEO_SAN) -Wall -Wextra -Werror \
+	    $(FUZZ_VIDEO_INC) -c video/fuzz/fuzz_text.c -o $(BUILD)/fuzz/obj/video-fuzz_text.o
+	@$(FUZZ_VIDEO_CC) -g -O1 -std=gnu11 $(FUZZ_VIDEO_SAN) $(FUZZ_VIDEO_COV) -Wall -Wextra \
+	    -Werror $(FUZZ_VIDEO_INC) video/src/subs.c video/src/playlist.c \
+	    $(BUILD)/fuzz/obj/video-fuzz_text.o $(BUILD)/fuzz/obj/video-driver.o -lm -o $@
+
+$(FUZZ_VIDEO_SEED)/.made: video/video.mk
+	@mkdir -p $(dir $@)
+	@printf '\0001\n00:00:01,000 --> 00:00:02,500\n<i>Hello</i> {\\an8}there\n\n2\n00:00:03.000 --> 00:00:04,000\r\nTwo\r\nlines\r\n\r\n' > $(dir $@)srt-utf8
+	@printf '\000\357\273\2771\n01:02:03,4 --> 01:02:04,56789\nSch\366n, caf\351\n\n' > $(dir $@)srt-latin1-bom
+	@printf '\000999999:59:59,999 --> 00:00:00,000\n\n-->\n\n00:61:00,000 --> 1:2:3\nx\n' > $(dir $@)srt-odd
+	@printf '\0010,0,Default,,0,0,0,,{\\i1}Hi{\\i0}\\Nnext line\\hspace' > $(dir $@)ass
+	@printf '\002<b>bold</b> & <font color="red">red</font>\nline' > $(dir $@)plain
+	@printf '\003/home/kovi/Videos/Episode 10.mkv' > $(dir $@)name
+	@printf '\003.hidden/film.2.of.3.mp4' > $(dir $@)name-dots
+	@printf '\0041:05:30' > $(dir $@)time
+	@printf '\004 90s' > $(dir $@)time-s
+	@printf '\0041e308:1e308:5' > $(dir $@)time-huge
+	@printf '\005Title\001\177 caf\303\251 \300\257 \355\240\200 \364\220\200\200 cut\342\202' > $(dir $@)fix
+	@touch $@
+
+fuzz-video-quick: $(FUZZ_VIDEO_BIN) $(FUZZ_VIDEO_SEED)/.made
+	@mkdir -p $(BUILD)/fuzz/crashes/video-text
+	@echo "  FUZZ   the Video Player's text (quick)"
+	@$(FUZZ_VIDEO_BIN) -corpus $(FUZZ_VIDEO_SEED) -time 5 -seed 1 -max_len 65536 -timeout 5 \
+	    -crashes $(BUILD)/fuzz/crashes/video-text -quiet
+
+fuzz-video: $(FUZZ_VIDEO_BIN) $(FUZZ_VIDEO_SEED)/.made
+	@mkdir -p $(BUILD)/fuzz/crashes/video-text
+	@$(FUZZ_VIDEO_BIN) -corpus $(FUZZ_VIDEO_SEED) -time $(FUZZ_TIME) -max_len 65536 -timeout 5 \
+	    -crashes $(BUILD)/fuzz/crashes/video-text
+
+.PHONY: fuzz-video fuzz-video-quick

@@ -13,6 +13,8 @@
  * their formats' rules.
  */
 #include <errno.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,29 +33,65 @@ void sub_list_clear(struct sub_list *l)
     memset(l, 0, sizeof *l);
 }
 
-bool sub_list_add(struct sub_list *l, double start, double end, const char *text)
+/* Room for one more; false when there is none. */
+static bool sub_list_room(struct sub_list *l)
 {
-    if (text == NULL || text[0] == '\0' || end <= start)
+    if (l->count < l->capacity)
+        return true;
+    if (l->capacity > SIZE_MAX / 2 / sizeof *l->items)
         return false;
-    if (l->count == l->capacity) {
-        size_t capacity = l->capacity ? l->capacity * 2 : 64;
-        struct subtitle *items = realloc(l->items, capacity * sizeof *items);
-        if (items == NULL)
-            return false;
-        l->items = items;
-        l->capacity = capacity;
-    }
+    size_t capacity = l->capacity ? l->capacity * 2 : 64;
+    struct subtitle *items = realloc(l->items, capacity * sizeof *items);
+    if (items == NULL)
+        return false;
+    l->items = items;
+    l->capacity = capacity;
+    return true;
+}
+
+/* At the end, unsorted (sub_parse_srt sorts once when it is done). */
+static bool sub_list_append(struct sub_list *l, double start, double end, const char *text)
+{
+    if (text == NULL || text[0] == '\0' || !(end > start) || !sub_list_room(l))
+        return false;
     char *copy = strdup(text);
     if (copy == NULL)
         return false;
-    /* Kept in order of start (subtitles nearly always come in order:
-     * this only looks back past the few that don't). */
+    l->items[l->count] = (struct subtitle){ start, end, copy, l->count };
+    l->count++;
+    if (end - start > l->longest)
+        l->longest = end - start;
+    return true;
+}
+
+static int by_start(const void *x, const void *y)
+{
+    const struct subtitle *a = x, *b = y;
+    if (a->start != b->start)
+        return a->start < b->start ? -1 : 1;
+    return a->order < b->order ? -1 : a->order > b->order;
+}
+
+bool sub_list_add(struct sub_list *l, double start, double end, const char *text)
+{
+    if (text == NULL || text[0] == '\0' || !(end > start))
+        return false;
+    if (!sub_list_room(l))
+        return false;
+    char *copy = strdup(text);
+    if (copy == NULL)
+        return false;
+    /* Kept in order of start (a film's own track, VIDEO_SUBS_MAX at most
+     * and nearly always in order: this only looks back past the few that
+     * don't). */
     size_t at = l->count;
     while (at > 0 && l->items[at - 1].start > start)
         at--;
     memmove(&l->items[at + 1], &l->items[at], (l->count - at) * sizeof *l->items);
-    l->items[at] = (struct subtitle){ start, end, copy };
+    l->items[at] = (struct subtitle){ start, end, copy, l->count };
     l->count++;
+    if (end - start > l->longest)
+        l->longest = end - start;
     return true;
 }
 
@@ -63,7 +101,22 @@ size_t sub_list_text_at(const struct sub_list *l, double t, char *out, size_t si
     if (size == 0)
         return 0;
     out[0] = '\0';
-    for (size_t i = 0; i < l->count && l->items[i].start <= t; i++) {
+    /* the first that starts after t, by a binary search */
+    size_t lo = 0, hi = l->count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (l->items[mid].start <= t)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    /* back from there over those that may still be on (started no more
+     * than `longest` ago), a bounded number, then shown in order */
+    size_t first = lo;
+    while (first > 0 && lo - first < SUBS_SHOWN_LOOKBACK &&
+           l->items[first - 1].start >= t - l->longest)
+        first--;
+    for (size_t i = first; i < lo; i++) {
         const struct subtitle *s = &l->items[i];
         if (t >= s->end)
             continue;
@@ -76,35 +129,87 @@ size_t sub_list_text_at(const struct sub_list *l, double t, char *out, size_t si
         used += n;
         out[used] = '\0';
     }
-    return used;
+    video_text_fix(out, true);                      /* the cut at `size` */
+    return strlen(out);
 }
 
 /* ------------------------------------------------------------- encodings */
 
+/* The length of the well-formed UTF-8 character at p (at most `left`
+ * bytes there), or 0 when it isn't one: overlong forms (C0, C1, E0 80-9F,
+ * F0 80-8F), surrogates (ED A0-BF) and code points past U+10FFFF (F4 90+,
+ * F5-FF) are not (RFC 3629). */
+static size_t utf8_char(const unsigned char *p, size_t left)
+{
+    unsigned c = p[0];
+    if (c < 0x80)
+        return 1;
+    size_t more;
+    unsigned lo = 0x80, hi = 0xBF;              /* the second byte's range */
+    if (c >= 0xC2 && c <= 0xDF)
+        more = 1;
+    else if (c >= 0xE0 && c <= 0xEF) {
+        more = 2;
+        if (c == 0xE0)
+            lo = 0xA0;
+        else if (c == 0xED)
+            hi = 0x9F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+        more = 3;
+        if (c == 0xF0)
+            lo = 0x90;
+        else if (c == 0xF4)
+            hi = 0x8F;
+    } else
+        return 0;
+    if (left < more + 1 || p[1] < lo || p[1] > hi)
+        return 0;
+    for (size_t i = 2; i <= more; i++)
+        if ((p[i] & 0xC0) != 0x80)
+            return 0;
+    return more + 1;
+}
+
 bool sub_utf8_valid(const char *s, size_t n)
 {
-    const unsigned char *p = (const unsigned char *)s, *end = p + n;
-    while (p < end) {
-        unsigned c = *p++;
-        int more;
-        if (c < 0x80)
-            continue;
-        else if (c >= 0xC2 && c <= 0xDF)
-            more = 1;
-        else if (c >= 0xE0 && c <= 0xEF)
-            more = 2;
-        else if (c >= 0xF0 && c <= 0xF4)
-            more = 3;
-        else
+    const unsigned char *p = (const unsigned char *)s;
+    for (size_t i = 0; i < n;) {
+        size_t len = utf8_char(p + i, n - i);
+        if (len == 0)
             return false;
-        if (end - p < more)
-            return false;
-        for (int i = 0; i < more; i++)
-            if ((p[i] & 0xC0) != 0x80)
-                return false;
-        p += more;
+        i += len;
     }
     return true;
+}
+
+void video_text_fix(char *s, bool keep_newlines)
+{
+    unsigned char *p = (unsigned char *)s;
+    size_t n = strlen(s);
+    for (size_t i = 0; i < n;) {
+        if (p[i] < 0x20 || p[i] == 0x7F) {
+            if (!(keep_newlines && p[i] == '\n'))
+                p[i] = ' ';
+            i++;
+            continue;
+        }
+        size_t len = utf8_char(p + i, n - i);
+        if (len > 0) {
+            i += len;
+            continue;
+        }
+        /* a character cut off at the end (a limit cut it): dropped;
+         * anything else not UTF-8: a '?' each byte */
+        bool cut_at_end = p[i] >= 0xC2 && p[i] <= 0xF4 && n - i < 4;
+        for (size_t k = i + 1; cut_at_end && k < n; k++)
+            if ((p[k] & 0xC0) != 0x80)
+                cut_at_end = false;
+        if (cut_at_end) {
+            p[i] = '\0';
+            return;
+        }
+        p[i++] = '?';
+    }
 }
 
 /* Latin-1 to UTF-8: a new string (each byte >= 0x80 becomes two). */
@@ -194,6 +299,7 @@ static void clean_text(const char *in, size_t n, bool ass_escapes, char *out, si
         line = end ? end + 1 : line + len;
     }
     out[w] = '\0';
+    video_text_fix(out, true);                  /* the cut at `size`, controls */
 }
 
 void sub_plain_text(const char *ass, bool is_ass, char *out, size_t size)
@@ -225,16 +331,71 @@ void sub_plain_text(const char *ass, bool is_ass, char *out, size_t size)
     clean_text(text, strlen(text), true, out, size);
 }
 
+/* ------------------------------------------------------- a typed time */
+
+double video_parse_time(const char *t)
+{
+    double parts[3] = { 0 };
+    int count = 0;
+    const char *c = t;
+    while (*c == ' ')
+        c++;
+    if (*c == '\0')
+        return -1;
+    while (*c) {
+        if (count == 3)
+            return -1;
+        char *end;
+        double v = strtod(c, &end);
+        if (end == c || !isfinite(v) || v < 0)
+            return -1;
+        parts[count++] = v;
+        c = end;
+        while (*c == ' ')
+            c++;
+        if (*c == ':')
+            c++;
+        else if (*c == 's' && c[1] == '\0')
+            c++;
+        else if (*c != '\0')
+            return -1;
+    }
+    double s = 0;
+    for (int i = 0; i < count; i++)
+        s = s * 60 + parts[i];
+    return isfinite(s) ? s : -1;            /* "1e308:0" is no time */
+}
+
 /* ------------------------------------------------------------------ SRT */
 
 /* "00:01:02,345" (or with '.') to seconds; false if it isn't one. */
+/* Up to `most` decimal digits into *out; false when there are none or
+ * more (sscanf's %u is undefined past UINT_MAX: a file could say
+ * 99999999999:00:00). */
+static bool srt_number(const char **p, unsigned most, unsigned *out)
+{
+    const char *q = *p;
+    unsigned v = 0, digits = 0;
+    while (*q >= '0' && *q <= '9') {
+        if (++digits > most)
+            return false;
+        v = v * 10 + (unsigned)(*q++ - '0');
+    }
+    if (digits == 0)
+        return false;
+    *out = v;
+    *p = q;
+    return true;
+}
+
 static bool srt_time(const char **p, double *out)
 {
     unsigned h, m, s, ms = 0;
-    int n = 0;
-    if (sscanf(*p, "%u:%u:%u%n", &h, &m, &s, &n) != 3)
+    const char *q = *p;
+    /* hours: up to 6 digits (over 100 years of film); minutes, seconds: 2 */
+    if (!srt_number(&q, 6, &h) || *q++ != ':' || !srt_number(&q, 2, &m) || *q++ != ':' ||
+        !srt_number(&q, 2, &s))
         return false;
-    const char *q = *p + n;
     if (*q == ',' || *q == '.') {
         q++;
         unsigned frac = 0, digits = 0;
@@ -326,7 +487,7 @@ long sub_parse_srt(struct sub_list *l, const char *data, size_t size, bool *lati
             }
             text[used] = '\0';
             clean_text(text, used, false, clean, VIDEO_TEXT_MAX);
-            if (sub_list_add(l, start, end, clean))
+            if (l->count < SRT_CUES_MAX && sub_list_append(l, start, end, clean))
                 added++;
             continue;
         }
@@ -335,6 +496,10 @@ long sub_parse_srt(struct sub_list *l, const char *data, size_t size, bool *lati
     free(text);
     free(clean);
     free(owned);
+    /* sorted once (a file's cues out of order would otherwise cost a
+     * move each: O(n^2)); stable by the file's order */
+    if (l->count > 1)
+        qsort(l->items, l->count, sizeof *l->items, by_start);
     return added;
 }
 

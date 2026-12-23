@@ -58,6 +58,7 @@
 #include <time.h>
 
 #include <libavutil/channel_layout.h>
+#include <libavutil/display.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 
@@ -316,26 +317,62 @@ static void reader_choose_subs(struct engine *e, struct reader_state *rs, int ch
 }
 
 /* A decoded subtitle into the list (under the lock). */
-static void add_subtitle(struct engine *e, const AVSubtitle *sub, const AVPacket *pkt,
-                         AVRational tb)
+/* A subtitle's times: false when it has none. `open`: it gave no end
+ * (*end is then the packet's duration, or 4 s: what text gets). */
+static bool subtitle_times(const AVSubtitle *sub, const AVPacket *pkt, AVRational tb,
+                           double *start, double *end, bool *open)
 {
     double base = sub->pts != AV_NOPTS_VALUE ? sub->pts / (double)AV_TIME_BASE
                                              : ts_seconds(pkt->pts, tb);
     if (isnan(base))
+        return false;
+    *start = base + sub->start_display_time / 1000.0;
+    *end = base + sub->end_display_time / 1000.0;
+    *open = sub->end_display_time == 0 || sub->end_display_time == UINT32_MAX ||
+            *end <= *start;
+    if (*open)
+        *end = pkt->duration > 0 ? base + pkt->duration * av_q2d(tb) : *start + 4.0;
+    return true;
+}
+
+static bool bitmap_codec(const AVCodecContext *c)
+{
+    return c->codec_id == AV_CODEC_ID_HDMV_PGS_SUBTITLE || c->codec_id == AV_CODEC_ID_DVD_SUBTITLE;
+}
+
+/* A decoded picture subtitle, kept (bitmap.c), outside the lock: the
+ * copy is made here and put in the list under the lock. */
+static void add_bitmap_subtitle(struct engine *e, const AVCodecContext *dec, const AVSubtitle *sub,
+                                const AVPacket *pkt, AVRational tb, int serial)
+{
+    double start, end;
+    bool open;
+    if (!subtitle_times(sub, pkt, tb, &start, &end, &open))
         return;
-    double start = base + sub->start_display_time / 1000.0;
-    double end = base + sub->end_display_time / 1000.0;
-    if (sub->end_display_time == 0 || sub->end_display_time == UINT32_MAX) {
-        end = pkt->duration > 0 ? base + pkt->duration * av_q2d(tb) : start + 4.0;
-    }
+    struct bitmap_sub b;
+    if (bitmap_from_avsub(sub, dec->width, dec->height, e->width, e->height, start,
+                          open ? NAN : end, &b) < 0)
+        return;
+    pthread_mutex_lock(&e->lock);
+    if (serial == e->serial)
+        bitmap_list_add(&e->bitmaps, &b);           /* takes it */
+    pthread_mutex_unlock(&e->lock);
+    bitmap_sub_free(&b);                            /* empty if it was taken */
+}
+
+static void add_subtitle(struct engine *e, const AVSubtitle *sub, const AVPacket *pkt,
+                         AVRational tb)
+{
+    double start, end;
+    bool open;
+    if (!subtitle_times(sub, pkt, tb, &start, &end, &open))
+        return;
     char text[VIDEO_TEXT_MAX] = "", part[VIDEO_TEXT_MAX];
     size_t used = 0;
     for (unsigned i = 0; i < sub->num_rects; i++) {
         const AVSubtitleRect *r = sub->rects[i];
-        if (r->type == SUBTITLE_BITMAP) {
-            e->bitmap_subs = true;
-            continue;
-        }
+        if (r->type == SUBTITLE_BITMAP)
+            continue;                               /* add_bitmap_subtitle's */
         sub_plain_text(r->type == SUBTITLE_ASS ? r->ass : r->text, r->type == SUBTITLE_ASS, part,
                        sizeof part);
         size_t n = strlen(part);
@@ -442,7 +479,7 @@ static void do_seek(struct engine *e, struct reader_state *rs, double target, in
     queue_clear(&e->aq);
     pictures_clear(e);
     sub_list_clear(&e->subs);
-    e->bitmap_subs = false;
+    bitmap_list_clear(&e->bitmaps);
     e->audio_index = audio;
     e->sub_choice = sub;
     e->target = target;
@@ -572,10 +609,15 @@ static void *reader_main(void *arg)
             AVSubtitle sub;
             int got = 0;
             if (avcodec_decode_subtitle2(rs.sdec, &sub, &got, pkt) >= 0 && got) {
-                pthread_mutex_lock(&e->lock);
-                if (serial == e->serial)
-                    add_subtitle(e, &sub, pkt, e->fmt->streams[index]->time_base);
-                pthread_mutex_unlock(&e->lock);
+                AVRational tb = e->fmt->streams[index]->time_base;
+                if (bitmap_codec(rs.sdec)) {
+                    add_bitmap_subtitle(e, rs.sdec, &sub, pkt, tb, serial);
+                } else {
+                    pthread_mutex_lock(&e->lock);
+                    if (serial == e->serial)
+                        add_subtitle(e, &sub, pkt, tb);
+                    pthread_mutex_unlock(&e->lock);
+                }
                 avsubtitle_free(&sub);
             }
             av_packet_unref(pkt);
@@ -822,8 +864,13 @@ static void sound_frame(struct engine *e, struct sound_state *ss, AVFrame *frame
     ss->next_pts = pts + length;
     if (pts + length <= ss->target)
         return;                             /* before the seek's target */
+    /* A hostile file can claim any rate: 1 Hz would make every frame
+     * hundreds of megabytes once resampled. Real sound is 1 kHz-768 kHz,
+     * and one frame's output is bounded (about 22 s at 48 kHz). */
+    if (frame->sample_rate < SOUND_RATE_MIN || frame->sample_rate > SOUND_RATE_MAX)
+        return;
     int room = swr_get_out_samples(ss->swr, frame->nb_samples);
-    if (room <= 0)
+    if (room <= 0 || room > SOUND_FRAME_MAX)
         return;
     if (room > ss->buffer_frames) {
         av_freep(&ss->buffer);
@@ -842,9 +889,10 @@ static void sound_frame(struct engine *e, struct sound_state *ss, AVFrame *frame
     const int16_t *samples = (const int16_t *)ss->buffer;
     /* Cut within the frame at the target. */
     if (pts < ss->target) {
-        int skip = (int)((ss->target - pts) * VIDEO_RATE);
-        if (skip >= got)
+        double skip_d = (ss->target - pts) * VIDEO_RATE;     /* compared first: */
+        if (!(skip_d < got))                                /* no int overflow */
             return;
+        int skip = (int)skip_d;
         samples += skip * 2;
         got -= skip;
         pts = ss->target;
@@ -1174,8 +1222,10 @@ static void request_seek(struct engine *e, double absolute, int audio, int sub)
 
 void engine_seek(struct engine *e, double position)
 {
-    if (position < 0)
-        position = 0;
+    if (!(position >= 0))
+        position = 0;                               /* and NaN */
+    if (position > SEEK_MAX_SECONDS)                /* the length unknown: a typed */
+        position = SEEK_MAX_SECONDS;                /* 1e300 must not overflow ts */
     if (e->duration > 0 && position > e->duration)
         position = e->duration;
     pthread_mutex_lock(&e->lock);
@@ -1277,6 +1327,60 @@ void engine_choose_subtitle(struct engine *e, int choice)
         request_seek(e, e->start + engine_position(e), audio, choice);
 }
 
+bool engine_choose_audio(struct engine *e, int index)
+{
+    bool known = false;
+    for (int i = 0; i < e->audio_count; i++)
+        if (e->audio_tracks[i].index == index)
+            known = true;
+    if (!known)
+        return false;
+    pthread_mutex_lock(&e->lock);
+    int now = e->seek_pending ? e->seek_audio : e->audio_index;
+    int sub = e->seek_pending ? e->seek_sub : e->sub_choice;
+    pthread_mutex_unlock(&e->lock);
+    if (now != index)
+        request_seek(e, e->start + engine_position(e), index, sub);
+    return true;
+}
+
+int engine_audio_now(struct engine *e)
+{
+    pthread_mutex_lock(&e->lock);
+    int now = e->seek_pending ? e->seek_audio : e->audio_index;
+    pthread_mutex_unlock(&e->lock);
+    return now;
+}
+
+int engine_sub_now(struct engine *e)
+{
+    pthread_mutex_lock(&e->lock);
+    int now = e->seek_pending ? e->seek_sub : e->sub_choice;
+    pthread_mutex_unlock(&e->lock);
+    return now;
+}
+
+void engine_set_srt(struct engine *e, struct sub_list *l, bool latin1)
+{
+    pthread_mutex_lock(&e->lock);
+    struct sub_list old = e->external;
+    e->external = *l;
+    e->external_latin1 = latin1;
+    pthread_mutex_unlock(&e->lock);
+    memset(l, 0, sizeof *l);                        /* the engine's now */
+    sub_list_clear(&old);
+    engine_choose_subtitle(e, SUB_EXTERNAL);
+}
+
+int engine_chapter_at(const struct engine *e, double position)
+{
+    int at = -1;
+    for (int i = 0; i < e->chapter_count; i++)
+        if (e->chapters[i].start <= position + 0.001)
+            at = i;
+    return at;
+}
+
 void engine_next_subtitle(struct engine *e, char *out, size_t size)
 {
     /* The order: the file's tracks, the .srt beside it, off. */
@@ -1315,6 +1419,20 @@ size_t engine_subtitle(struct engine *e, double t, char *out, size_t size)
     return n;
 }
 
+uint64_t engine_bitmap_subtitle(struct engine *e, double t, uint64_t have, struct bitmap_sub *out)
+{
+    uint64_t id = 0;
+    pthread_mutex_lock(&e->lock);
+    const struct bitmap_sub *b = e->sub_choice >= 0 ? bitmap_list_at(&e->bitmaps, t) : NULL;
+    if (b != NULL) {
+        id = b->id;
+        if (id != have && bitmap_sub_copy(out, b) < 0)
+            id = 0;                                 /* no memory: not shown this time */
+    }
+    pthread_mutex_unlock(&e->lock);
+    return id;
+}
+
 /* ---------------------------------------------------------- open, close */
 
 static void describe_track(AVStream *st, int number, char *out, size_t size)
@@ -1337,6 +1455,7 @@ static void describe_track(AVStream *st, int number, char *out, size_t size)
         n += (size_t)snprintf(out + n, size - n, "%s, ", lang->value);
     if (n < size)
         snprintf(out + n, size - n, "%s%s", avcodec_get_name(par->codec_id), channels);
+    video_text_fix(out, false);             /* the file's title and language */
 }
 
 static bool text_subtitles(enum AVCodecID id)
@@ -1415,6 +1534,54 @@ int engine_open(struct engine *e, const char *path, const struct engine_options 
             e->video_missing = true;
         }
     }
+    /* What the person sees in Properties. */
+    if (e->fmt->iformat != NULL && e->fmt->iformat->long_name != NULL)
+        snprintf(e->container, sizeof e->container, "%s", e->fmt->iformat->long_name);
+    else if (e->fmt->iformat != NULL && e->fmt->iformat->name != NULL)
+        snprintf(e->container, sizeof e->container, "%s", e->fmt->iformat->name);
+    e->bit_rate = e->fmt->bit_rate > 0 ? e->fmt->bit_rate : 0;
+    if (e->video_index >= 0) {
+        AVStream *st = e->fmt->streams[e->video_index];
+        AVRational rate = av_guess_frame_rate(e->fmt, st, NULL);
+        e->frame_rate = rate.num > 0 && rate.den > 0 ? av_q2d(rate) : 0;
+        const char *pf = av_get_pix_fmt_name((enum AVPixelFormat)st->codecpar->format);
+        snprintf(e->pixel_format, sizeof e->pixel_format, "%s", pf != NULL ? pf : "");
+        /* A phone holds its picture sideways and says how to turn it. */
+        const AVPacketSideData *sd = av_packet_side_data_get(st->codecpar->coded_side_data,
+                                                             st->codecpar->nb_coded_side_data,
+                                                             AV_PKT_DATA_DISPLAYMATRIX);
+        if (sd != NULL && sd->size >= 9 * sizeof(int32_t)) {
+            double turn = -av_display_rotation_get((const int32_t *)sd->data);
+            if (isfinite(turn)) {
+                long q = lrint(turn / 90.0) % 4;    /* to the nearest quarter */
+                e->rotation = (int)((q + 4) % 4) * 90;
+            }
+        }
+    }
+    /* The chapters, in order and inside the file (a file's own list is
+     * input like any other: bounded, nonsense times left out). */
+    for (unsigned i = 0; i < e->fmt->nb_chapters && e->chapter_count < VIDEO_CHAPTERS_MAX; i++) {
+        const AVChapter *c = e->fmt->chapters[i];
+        if (c == NULL || c->time_base.num <= 0 || c->time_base.den <= 0)
+            continue;
+        double at = c->start * av_q2d(c->time_base) - e->start;
+        if (!isfinite(at) || at < 0)
+            at = 0;
+        if (e->duration > 0 && at >= e->duration)
+            continue;
+        if (e->chapter_count > 0 && at <= e->chapters[e->chapter_count - 1].start)
+            continue;                   /* out of order or a repeat */
+        struct chapter *ch = &e->chapters[e->chapter_count++];
+        ch->start = at;
+        const AVDictionaryEntry *t = av_dict_get(c->metadata, "title", NULL, 0);
+        if (t != NULL && t->value != NULL && t->value[0] != '\0') {
+            snprintf(ch->title, sizeof ch->title, "%s", t->value);
+            video_text_fix(ch->title, false);   /* controls, bad UTF-8, the cut */
+        } else {
+            snprintf(ch->title, sizeof ch->title, "Chapter %d", e->chapter_count);
+        }
+    }
+
     /* The sound tracks we can decode, and the text subtitle tracks. */
     for (unsigned i = 0; i < e->fmt->nb_streams; i++) {
         AVStream *st = e->fmt->streams[i];
@@ -1433,8 +1600,7 @@ int engine_open(struct engine *e, const char *path, const struct engine_options 
             t->index = (int)i;
             describe_track(st, e->sub_count, t->label, sizeof t->label);
             if (!text_subtitles(st->codecpar->codec_id))
-                strncat(t->label, " (pictures: not shown yet)",
-                        sizeof t->label - strlen(t->label) - 1);
+                strncat(t->label, " (pictures)", sizeof t->label - strlen(t->label) - 1);
         }
     }
     if (!opt->no_audio && e->audio_count > 0) {
@@ -1444,6 +1610,9 @@ int engine_open(struct engine *e, const char *path, const struct engine_options 
         e->fmt->streams[e->audio_index]->discard = AVDISCARD_DEFAULT;
         snprintf(e->audio_codec, sizeof e->audio_codec, "%s",
                  avcodec_get_name(e->fmt->streams[e->audio_index]->codecpar->codec_id));
+        const AVCodecParameters *cp = e->fmt->streams[e->audio_index]->codecpar;
+        e->audio_rate = cp->sample_rate > 0 ? cp->sample_rate : 0;
+        e->audio_channels = cp->ch_layout.nb_channels > 0 ? cp->ch_layout.nb_channels : 0;
     }
     if (e->video_index < 0 && e->audio_index < 0) {
         if (e->video_missing)
@@ -1466,8 +1635,7 @@ int engine_open(struct engine *e, const char *path, const struct engine_options 
     else
         for (int i = 0; i < e->sub_count; i++) {
             AVStream *st = e->fmt->streams[e->sub_tracks[i].index];
-            if (st->disposition & (AV_DISPOSITION_DEFAULT | AV_DISPOSITION_FORCED) &&
-                text_subtitles(st->codecpar->codec_id)) {
+            if (st->disposition & (AV_DISPOSITION_DEFAULT | AV_DISPOSITION_FORCED)) {
                 e->sub_choice = e->sub_tracks[i].index;
                 break;
             }
@@ -1528,6 +1696,7 @@ void engine_close(struct engine *e)
     queue_clear(&e->aq);
     pictures_clear(e);
     sub_list_clear(&e->subs);
+    bitmap_list_free(&e->bitmaps);
     sub_list_clear(&e->external);
     if (e->stream >= 0)
         handle_close(e->stream);

@@ -8,7 +8,10 @@
  * stream muted: no sound card is needed - without one the kernel's null
  * output keeps the clock), only nobody looks at the pictures.
  *   1. subtitles without files: SRT (UTF-8, a byte-order mark, Latin-1,
- *      tags), ASS lines' styling, the .srt beside a file, overlaps;
+ *      tags), ASS lines' styling, the .srt beside a file, overlaps; the
+ *      resume key (resume.c) of files it writes: kept over a rename,
+ *      different for different content, none for a missing file; the
+ *      file chooser's request as the desktop checks it, and its folder;
  *   2. every clip of AVDIR/list.txt: opens (or, for the subtitle-only
  *      files, is refused with a sentence), plays a second on the sound
  *      clock - pictures come in order, scaled to BGRX by libswscale (8-
@@ -17,7 +20,11 @@
  *      each is where it should be), and plays out its end;
  *   3. the subtitle tracks (mov_text, SRT and ASS in MKV, WebVTT): each
  *      chosen in turn shows "Hello from Kovalen." at 0.5 s; S goes
- *      through the tracks and off;
+ *      through the tracks and off; picture subtitles (K340): a PGS
+ *      display set built by hand, decoded, kept, cleared, drawn scaled
+ *      and between black bars, hostile rectangles left out, the list
+ *      bounded (no clips needed); with clips, PGS and DVD tracks shown
+ *      at 0.5 s and gone at 1.2 s;
  *   4. an .srt beside a copy of a clip (in /tmp), UTF-8 and then Latin-1:
  *      found, chosen, its text shown;
  *   5. every damaged clip in BADDIR, played as fast as it decodes: it
@@ -64,6 +71,10 @@
 #include "video.h"
 #include "kovalen.h"
 #include "wm/wm.h"
+#include "wm/choose.h"
+#include "golden.h"
+#include "gfx/system.h"
+#include "ui.h"
 
 #define AV_DIR_DEFAULT  "/disk/Kovalen/av"
 #define BAD_DIR_DEFAULT "/disk/Kovalen/avbad"
@@ -244,6 +255,13 @@ static void check_speed_playing(const char *dir)
 
 /* --------------------------------------------------------- 1. subtitles */
 
+static uint64_t now_ms_test(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
 static void check_subtitle_parsing(void)
 {
     struct sub_list l = { 0 };
@@ -274,6 +292,48 @@ static void check_subtitle_parsing(void)
     sub_list_clear(&l);
     CHECK(sub_parse_srt(&l, "nonsense\n\n", 10, NULL) == 0, "no cues");
     sub_list_clear(&l);
+    /* hours past six digits are no time (sscanf's %u was undefined past
+     * UINT_MAX); six digits are */
+    static const char huge[] = "1\n99999999999:00:00,000 --> 99999999999:00:01,000\nx\n\n"
+                               "2\n999999:00:00,000 --> 999999:00:01,000\ny\n";
+    CHECK(sub_parse_srt(&l, huge, sizeof huge - 1, NULL) == 1 && l.items[0].start == 999999 * 3600.0,
+          "an absurd hour refused, six digits taken");
+    sub_list_clear(&l);
+    /* a large .srt in reverse order: sorted once (it was a move per cue,
+     * O(n^2)), and the text at a time found by a binary search */
+    {
+        enum { CUES = 50000 };
+        char *big = malloc((size_t)CUES * 48);
+        size_t used = 0;
+        for (int i = CUES - 1; big != NULL && i >= 0; i--)
+            used += (size_t)snprintf(big + used, 48, "%d:%02d:%02d,000 --> %d:%02d:%02d,500\nc%d\n\n",
+                                     i / 3600, i / 60 % 60, i % 60, i / 3600, i / 60 % 60, i % 60, i);
+        uint64_t t0 = now_ms_test();
+        long n = big != NULL ? sub_parse_srt(&l, big, used, NULL) : -1;
+        uint64_t took = now_ms_test() - t0;
+        bool ordered = n == CUES;
+        for (size_t i = 1; ordered && i < l.count; i++)
+            ordered = l.items[i - 1].start < l.items[i].start;
+        CHECK(ordered && took < 5000, "50000 cues in reverse: sorted (%ld in %llu ms)", n,
+              (unsigned long long)took);
+        sub_list_text_at(&l, 40000.2, text, sizeof text);
+        CHECK(strcmp(text, "c40000") == 0, "the text at 40000.2 s: \"%s\"", text);
+        sub_list_clear(&l);
+        free(big);
+    }
+    /* outside text fit to show */
+    {
+        char t[64] = "A\001B\177 caf\xC3\xA9 \xC0\xAF \xED\xA0\x80 cut\xE2\x82";
+        video_text_fix(t, false);
+        CHECK(strcmp(t, "A B  caf\xC3\xA9 ?? ??? cut") == 0, "text fixed: \"%s\"", t);
+        CHECK(!sub_utf8_valid("\xF4\x90\x80\x80", 4) && !sub_utf8_valid("\xE0\x80\x80", 3) &&
+              sub_utf8_valid("\xF0\x9F\x8E\xAC", 4), "UTF-8: strict (RFC 3629)");
+    }
+    CHECK(video_parse_time("1:05:30") == 3930 && video_parse_time(" 90s") == 90 &&
+          video_parse_time("12:00") == 720, "typed times");
+    CHECK(video_parse_time("1e308:0") == -1 && video_parse_time("1:2:3:4") == -1 &&
+          video_parse_time("-5") == -1 && video_parse_time("nan") == -1 &&
+          video_parse_time("") == -1, "typed nonsense refused");
 
     sub_plain_text("0,0,Default,,0,0,0,,{\\i1}Hello{\\i0}, you\\Nthere\\hnow", true, text,
                    sizeof text);
@@ -500,6 +560,312 @@ static void check_subtitle_tracks(const char *dir, const char *name, int expect)
     engine_close(&e);
 }
 
+/* ------------------------------------------- 3b. picture subtitles (K340) */
+
+/* A PGS display set built by hand (the HDMV segments as FFmpeg's pgssub
+ * reads them, without a .sup file's "PG" headers, as Matroska keeps
+ * them): on a 320 x 240 canvas, at (112, 190), a 96 x 24 white box with
+ * a 2-pixel black frame; colour 3 is half-transparent. `objects` 0: the
+ * empty set that clears the screen. */
+static size_t put16(uint8_t *p, unsigned v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; return 2; }
+
+static size_t segment(uint8_t *out, uint8_t type, const uint8_t *payload, size_t n)
+{
+    out[0] = type;
+    put16(out + 1, (unsigned)n);
+    memcpy(out + 3, payload, n);
+    return 3 + n;
+}
+
+/* One row of the box in PGS's run-length code. */
+static size_t pgs_row(uint8_t *p, int y)
+{
+    size_t n = 0;
+    bool edge = y < 2 || y >= 22;
+    if (edge) {                                     /* 96 of colour 2 */
+        p[n++] = 0; p[n++] = 0x80 | 0x40; p[n++] = 96; p[n++] = 2;
+    } else {
+        p[n++] = 2; p[n++] = 2;                     /* two single pixels */
+        p[n++] = 0; p[n++] = 0x80 | 0x40; p[n++] = 92 - 8; p[n++] = 1;
+        p[n++] = 0; p[n++] = 0x80 | 8; p[n++] = 3;  /* 8 of colour 3     */
+        p[n++] = 2; p[n++] = 2;
+    }
+    p[n++] = 0; p[n++] = 0;                         /* the line's end    */
+    return n;
+}
+
+static size_t pgs_display_set(uint8_t *out, int objects)
+{
+    uint8_t pl[1024];
+    size_t n = 0, at = 0;
+    /* Presentation: 320 x 240, epoch start (or normal for the clear). */
+    at = 0;
+    at += put16(pl + at, 320);
+    at += put16(pl + at, 240);
+    pl[at++] = 0x10;                                /* frame rate        */
+    at += put16(pl + at, objects ? 1 : 2);          /* composition number */
+    pl[at++] = objects ? 0x80 : 0x00;               /* epoch start       */
+    pl[at++] = 0;                                   /* no palette update */
+    pl[at++] = 0;                                   /* palette 0         */
+    pl[at++] = (uint8_t)objects;
+    if (objects) {
+        at += put16(pl + at, 0);                    /* object 0          */
+        pl[at++] = 0;                               /* window 0          */
+        pl[at++] = 0;                               /* not cropped       */
+        at += put16(pl + at, 112);
+        at += put16(pl + at, 190);
+    }
+    n += segment(out + n, 0x16, pl, at);
+    /* The window. */
+    at = 0;
+    pl[at++] = 1;
+    pl[at++] = 0;
+    at += put16(pl + at, 112);
+    at += put16(pl + at, 190);
+    at += put16(pl + at, 96);
+    at += put16(pl + at, 24);
+    n += segment(out + n, 0x17, pl, at);
+    if (objects) {
+        /* The palette: 1 white, 2 black, 3 white at half (Y, Cr, Cb, A). */
+        at = 0;
+        pl[at++] = 0;
+        pl[at++] = 0;
+        static const uint8_t colours[3][5] = { { 1, 235, 128, 128, 255 }, { 2, 16, 128, 128, 255 },
+                                               { 3, 235, 128, 128, 128 } };
+        for (int i = 0; i < 3; i++)
+            for (int k = 0; k < 5; k++)
+                pl[at++] = colours[i][k];
+        n += segment(out + n, 0x14, pl, at);
+        /* The object: its size and its rows. */
+        uint8_t rle[24 * 16];
+        size_t rn = 0;
+        for (int y = 0; y < 24; y++)
+            rn += pgs_row(rle + rn, y);
+        at = 0;
+        at += put16(pl + at, 0);                    /* object 0          */
+        pl[at++] = 0;                               /* version           */
+        pl[at++] = 0xC0;                            /* first and last    */
+        size_t data = rn + 4;
+        pl[at++] = (uint8_t)(data >> 16);
+        pl[at++] = (uint8_t)(data >> 8);
+        pl[at++] = (uint8_t)data;
+        at += put16(pl + at, 96);
+        at += put16(pl + at, 24);
+        memcpy(pl + at, rle, rn);
+        at += rn;
+        n += segment(out + n, 0x15, pl, at);
+    }
+    n += segment(out + n, 0x80, pl, 0);             /* the end           */
+    return n;
+}
+
+static int decode_pgs(AVCodecContext *c, const uint8_t *data, size_t size, int64_t pts,
+                      AVSubtitle *sub)
+{
+    AVPacket *pkt = av_packet_alloc();
+    if (pkt == NULL || av_new_packet(pkt, (int)size) < 0) {
+        av_packet_free(&pkt);
+        return -1;
+    }
+    memcpy(pkt->data, data, size);
+    pkt->pts = pkt->dts = pts;
+    int got = 0;
+    int err = avcodec_decode_subtitle2(c, sub, &got, pkt);
+    av_packet_free(&pkt);
+    return err < 0 ? -1 : got;
+}
+
+static uint32_t pixel(const struct gfx_surface *s, int x, int y)
+{
+    return s->pixels[(size_t)y * s->stride + x] & 0xFFFFFF;
+}
+
+static bool light(uint32_t p) { return ((p >> 16) & 0xFF) > 0xF0 && ((p >> 8) & 0xFF) > 0xF0 && (p & 0xFF) > 0xF0; }
+static bool dark(uint32_t p)  { return ((p >> 16) & 0xFF) < 0x18 && ((p >> 8) & 0xFF) < 0x18 && (p & 0xFF) < 0x18; }
+
+static void check_bitmap_subtitles(void)
+{
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_HDMV_PGS_SUBTITLE);
+    CHECK(codec != NULL, "the PGS decoder is built in");
+    CHECK(avcodec_find_decoder(AV_CODEC_ID_DVD_SUBTITLE) != NULL, "the DVD decoder is built in");
+    if (codec == NULL)
+        return;
+    AVCodecContext *c = avcodec_alloc_context3(codec);
+    if (c == NULL || avcodec_open2(c, codec, NULL) < 0) {
+        CHECK(false, "the PGS decoder opens");
+        avcodec_free_context(&c);
+        return;
+    }
+    c->pkt_timebase = (AVRational){ 1, 1000 };
+    static uint8_t set[4096];
+    size_t n = pgs_display_set(set, 1);
+    AVSubtitle sub;
+    memset(&sub, 0, sizeof sub);
+    int got = decode_pgs(c, set, n, 1000, &sub);
+    CHECK(got == 1 && sub.num_rects == 1, "PGS: one picture (%d, %u rects)", got, sub.num_rects);
+    struct bitmap_sub b;
+    memset(&b, 0, sizeof b);
+    if (got == 1 && sub.num_rects == 1) {
+        const AVSubtitleRect *r = sub.rects[0];
+        CHECK(r->x == 112 && r->y == 190 && r->w == 96 && r->h == 24,
+              "PGS: at %d,%d, %dx%d", r->x, r->y, r->w, r->h);
+        CHECK(bitmap_from_avsub(&sub, c->width, c->height, 0, 0, 1.0, NAN, &b) == 1,
+              "PGS: kept");
+        CHECK(b.canvas_w == 320 && b.canvas_h == 240, "PGS: its canvas %dx%d", b.canvas_w,
+              b.canvas_h);
+    }
+    avsubtitle_free(&sub);
+    /* Cut short, then damaged: nothing breaks, nothing shown. */
+    for (size_t cut = 1; cut < n; cut += 37) {
+        memset(&sub, 0, sizeof sub);
+        if (decode_pgs(c, set, cut, 1500, &sub) > 0)
+            avsubtitle_free(&sub);
+    }
+    avcodec_flush_buffers(c);
+    memset(&sub, 0, sizeof sub);
+    n = pgs_display_set(set, 0);
+    got = decode_pgs(c, set, n, 2500, &sub);
+    struct bitmap_sub clear;
+    CHECK(got == 1 && bitmap_from_avsub(&sub, c->width, c->height, 0, 0, 2.5, NAN, &clear) == 0,
+          "PGS: the empty set clears (%d)", got);
+    avsubtitle_free(&sub);
+    avcodec_free_context(&c);
+
+    /* The list: shown from its start until the next one. */
+    struct bitmap_list l;
+    memset(&l, 0, sizeof l);
+    struct bitmap_sub copy;
+    memset(&copy, 0, sizeof copy);
+    CHECK(b.count == 0 || bitmap_sub_copy(&copy, &b) == 0, "a copy");
+    CHECK(bitmap_list_add(&l, &b) && b.count == 0, "added (and taken)");
+    const struct bitmap_sub *at = bitmap_list_at(&l, 1.5);
+    CHECK(at != NULL && at->id != 0, "shown at 1.5 s");
+    CHECK(bitmap_list_at(&l, 0.9) == NULL, "not before its start");
+    CHECK(bitmap_list_at(&l, 20.0) != NULL && bitmap_list_at(&l, 40.0) == NULL,
+          "no end and nothing after it: 30 s at most");
+    CHECK(bitmap_list_add(&l, &clear), "the clear one");
+    CHECK(bitmap_list_at(&l, 2.4) != NULL && bitmap_list_at(&l, 2.6) == NULL,
+          "cleared at 2.5 s");
+    CHECK(l.count == 1, "a clear one is not kept: %zu", l.count);
+
+    /* Drawn over a blue picture twice its size (640 x 480): white inside,
+     * the black frame, half white over blue, the rest untouched. */
+    static uint32_t pixels[640 * 480];
+    for (size_t i = 0; i < 640 * 480; i++)
+        pixels[i] = 0x000080;
+    struct gfx_surface s;
+    gfx_surface_init(&s, pixels, 640, 480, 640);
+    struct bitmap_cache cache;
+    memset(&cache, 0, sizeof cache);
+    draw_bitmap_subtitle(&s, 0, 0, 640, 480, &copy, &cache);
+    CHECK(light(pixel(&s, 2 * 150, 2 * 202)), "white inside: %06x", pixel(&s, 300, 404));
+    CHECK(dark(pixel(&s, 2 * 112 + 1, 2 * 202)), "the black frame: %06x", pixel(&s, 225, 404));
+    uint32_t half = pixel(&s, 2 * (112 + 2 + 84 + 4), 2 * 202);
+    CHECK(((half >> 16) & 0xFF) > 0x60 && ((half >> 16) & 0xFF) < 0xA0 && (half & 0xFF) > 0xA0,
+          "half white over blue: %06x", half);
+    CHECK(pixel(&s, 100, 100) == 0x000080 && pixel(&s, 2 * 112 - 3, 2 * 202) == 0x000080,
+          "outside it: untouched");
+    /* Between black bars (a 640 x 360 picture at y 60): it moves with it. */
+    for (size_t i = 0; i < 640 * 480; i++)
+        pixels[i] = 0x000080;
+    draw_bitmap_subtitle(&s, 0, 60, 640, 360, &copy, &cache);
+    CHECK(light(pixel(&s, 300, 60 + 202 * 360 / 240)), "on a letterboxed picture");
+    CHECK(pixel(&s, 300, 2 * 202) == 0x000080, "not where the full-height one was");
+    bitmap_cache_free(&cache);
+
+    /* Hostile rectangles are left out: off the canvas, no colours, too big. */
+    AVSubtitleRect bad = { 0 };
+    AVSubtitleRect *rects[1] = { &bad };
+    AVSubtitle hand = { .num_rects = 1, .rects = rects };
+    static uint8_t idx[16 * 16];
+    static uint32_t pal[4] = { 0, 0xFFFFFFFF, 0, 0 };
+    bad.type = SUBTITLE_BITMAP;
+    bad.data[0] = idx;
+    bad.data[1] = (uint8_t *)pal;
+    bad.linesize[0] = 16;
+    bad.w = 16; bad.h = 16; bad.nb_colors = 4;
+    bad.x = 310; bad.y = 0;
+    struct bitmap_sub h;
+    CHECK(bitmap_from_avsub(&hand, 320, 240, 0, 0, 0, NAN, &h) == 0, "off the canvas: out");
+    bad.x = 0; bad.nb_colors = 0;
+    CHECK(bitmap_from_avsub(&hand, 320, 240, 0, 0, 0, NAN, &h) == 0, "no colours: out");
+    bad.nb_colors = 4; bad.linesize[0] = 8;
+    CHECK(bitmap_from_avsub(&hand, 320, 240, 0, 0, 0, NAN, &h) == 0, "rows too short: out");
+    bad.linesize[0] = 16;
+    CHECK(bitmap_from_avsub(&hand, 0, 0, 0, 0, 0, NAN, &h) < 0, "no canvas at all: refused");
+    CHECK(bitmap_from_avsub(&hand, 0, 0, 320, 240, 0, NAN, &h) == 1 && h.canvas_w == 320,
+          "no canvas of its own: the film's");
+    bitmap_sub_free(&h);
+    /* Bounded: at most VIDEO_BITMAPS_MAX kept, the oldest going. */
+    for (int i = 0; i < VIDEO_BITMAPS_MAX + 10; i++) {
+        if (bitmap_from_avsub(&hand, 320, 240, 0, 0, 10.0 + i, NAN, &h) == 1)
+            bitmap_list_add(&l, &h);
+        bitmap_sub_free(&h);
+    }
+    CHECK(l.count == VIDEO_BITMAPS_MAX, "kept: %zu", l.count);
+    CHECK(bitmap_list_at(&l, 10.0 + VIDEO_BITMAPS_MAX + 9.5) != NULL &&
+          bitmap_list_at(&l, 10.5) == NULL, "the newest kept, the oldest gone");
+    bitmap_list_free(&l);
+    bitmap_sub_free(&copy);
+}
+
+/* A clip with a picture subtitle track (tests/make-video-clips.py: the
+ * box above, from 0.2 s to 0.9 s): chosen, it is shown at 0.5 s and gone
+ * at 1.2 s. */
+static void check_bitmap_clip(const char *dir, const char *name)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        printf("video selftest: %s not made (the build machine's ffmpeg): skipped\n", name);
+        return;
+    }
+    struct engine e;
+    struct engine_options opt = { .volume = 0, .muted = true };
+    char why[256];
+    if (engine_open(&e, path, &opt, false, why, sizeof why) < 0) {
+        CHECK(false, "%s opens: %s", name, why);
+        return;
+    }
+    CHECK(e.sub_count == 1 && strstr(e.sub_tracks[0].label, "pictures") != NULL,
+          "%s: one picture track (%d)", name, e.sub_count);
+    if (e.sub_count >= 1)
+        engine_choose_subtitle(&e, e.sub_tracks[0].index);
+    struct picture cur = { 0 };
+    struct bitmap_sub b;
+    memset(&b, 0, sizeof b);
+    uint64_t id = 0;
+    bool shown = false, gone = false;
+    engine_seek(&e, 0.0);
+    double limit = seconds_now() + WAIT_LIMIT_MS / 1000.0;
+    while (seconds_now() < limit && !gone) {
+        double clock = engine_clock(&e, uptime_ns());
+        engine_pick(&e, clock, &cur);
+        if (!engine_waiting(&e)) {
+            double t = clock - e.start;
+            uint64_t now = engine_bitmap_subtitle(&e, clock, id, &b);
+            if (now != 0) {
+                id = now;
+                if (t >= 0.4 && t <= 0.8 && b.count == 1 && b.rects[0].w >= 90 &&
+                    b.rects[0].w <= 100 && b.rects[0].h >= 20 && b.rects[0].h <= 28)
+                    shown = true;
+            }
+            if (t >= 1.2) {
+                gone = now == 0;
+                break;
+            }
+        }
+        nap_ms(4);
+    }
+    CHECK(shown, "%s: the picture subtitle at 0.5 s (%u rects, %dx%d)", name, b.count,
+          b.count ? b.rects[0].w : 0, b.count ? b.rects[0].h : 0);
+    CHECK(gone, "%s: gone at 1.2 s", name);
+    bitmap_sub_free(&b);
+    picture_release(&cur);
+    engine_close(&e);
+}
+
 /* ------------------------------------------------------- 4. the .srt file */
 
 static bool copy_file(const char *from, const char *to)
@@ -562,6 +928,98 @@ static void check_external_srt(const char *dir)
     remove(TMP_DIR "/clip.srt");
     remove(TMP_DIR "/clip.flv");
     rmdir(TMP_DIR);
+}
+
+/* ------------------------------------------------ 1b. the resume key */
+
+/* resume.c (K346): a film's place is kept under a key of its size and
+ * both ends, so a rename or move keeps it; a changed file does not match;
+ * an old path entry still does. Files of its own, in /tmp. */
+static bool write_pattern(const char *path, size_t size, unsigned seed)
+{
+    FILE *f = fopen(path, "wb");
+    if (f == NULL)
+        return false;
+    bool ok = true;
+    for (size_t i = 0; i < size && ok; i++)
+        ok = fputc((int)((i * 131 + seed) & 0xFF), f) != EOF;
+    return fclose(f) == 0 && ok;
+}
+
+static void check_resume_key(void)
+{
+    mkdir(TMP_DIR, 0755);
+    char a[RESUME_KEY_MAX], b[RESUME_KEY_MAX], c[RESUME_KEY_MAX];
+    /* Over two 64 KiB parts (a middle that is not read), and a small one. */
+    bool wrote = write_pattern(TMP_DIR "/film.mkv", 300000, 7) &&
+                 write_pattern(TMP_DIR "/other.mkv", 300000, 8) &&
+                 write_pattern(TMP_DIR "/small.ts", 1000, 7);
+    CHECK(wrote, "resume key: wrote its files");
+    if (!wrote)
+        goto out;
+    CHECK(resume_key(TMP_DIR "/film.mkv", a, sizeof a) && strncmp(a, "id:300000:", 10) == 0,
+          "resume key: \"%s\"", a);
+    CHECK(rename(TMP_DIR "/film.mkv", TMP_DIR "/Renamed film.mkv") == 0, "renamed");
+    CHECK(resume_key(TMP_DIR "/Renamed film.mkv", b, sizeof b) && strcmp(a, b) == 0,
+          "resume key: the same after a rename (%s, %s)", a, b);
+    CHECK(resume_key(TMP_DIR "/other.mkv", c, sizeof c) && strcmp(a, c) != 0,
+          "resume key: another file of the same size differs");
+    CHECK(resume_key(TMP_DIR "/small.ts", c, sizeof c) && strncmp(c, "id:1000:", 8) == 0,
+          "resume key of a small file: \"%s\"", c);
+    CHECK(!resume_key(TMP_DIR "/missing.mkv", c, sizeof c) && c[0] == '\0',
+          "resume key: none for a missing file");
+    CHECK(!resume_key(TMP_DIR, c, sizeof c), "resume key: none for a folder");
+    CHECK(!resume_key(TMP_DIR "/other.mkv", c, 10) && c[0] == '\0',
+          "resume key: none when it does not fit");
+    const char *entries[3] = { "/disk/Films/Old.mkv", b, "id:5:0000000000000005" };
+    CHECK(resume_find(entries, 3, a, "/elsewhere/x.mkv") == 1, "found by key");
+    CHECK(resume_find(entries, 3, "", "/disk/Films/Old.mkv") == 0, "an old path entry");
+    CHECK(resume_find(entries, 3, "id:1:1", "/disk/Films/New.mkv") == -1, "not there");
+    /* A key never matches as a path, nor a path as a key. */
+    CHECK(resume_find(entries, 3, "/disk/Films/Old.mkv", "id:5:0000000000000005") == -1,
+          "keys and paths kept apart");
+out:
+    remove(TMP_DIR "/film.mkv");
+    remove(TMP_DIR "/Renamed film.mkv");
+    remove(TMP_DIR "/other.mkv");
+    remove(TMP_DIR "/small.ts");
+    rmdir(TMP_DIR);
+}
+
+/* --------------------------------------------- 1c. the file chooser */
+
+/* K341: "Open..." asks the system's chooser. The request itself is
+ * checked by the same code the desktop checks it with (wm/choose.c), so
+ * a name ending the desktop would refuse fails here, not on the Legion;
+ * and the folder it starts in. (The chooser's window, driven with keys,
+ * is Kovalen's desktop_chooser_test.c; the player's use of it is a check
+ * on the desktop by hand: docs in the K341 row.) */
+static void check_chooser_request(void)
+{
+    struct wm_choose m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_CHOOSE;
+    m.request = 1;
+    m.mode = WM_CHOOSE_OPEN;
+    size_t n = strlen(chooser_types());
+    CHECK(n < sizeof m.types, "the chooser's types fit: %zu bytes", n);
+    if (n < sizeof m.types)
+        memcpy(m.types, chooser_types(), n + 1);
+    CHECK(wm_choose_fields_ok(&m), "the desktop takes the chooser's request (\"%s\")",
+          chooser_types());
+    CHECK(strstr(chooser_types(), "mkv") != NULL && strstr(chooser_types(), "m2ts") != NULL,
+          "it offers the films");
+    char folder[64];
+    chooser_start("/disk/Films/A film.mkv", folder, sizeof folder);
+    CHECK(strcmp(folder, "/disk/Films") == 0, "starts in the film's folder: \"%s\"", folder);
+    chooser_start("/a.mkv", folder, sizeof folder);
+    CHECK(strcmp(folder, "/") == 0, "a film at the root: \"%s\"", folder);
+    chooser_start("", folder, sizeof folder);
+    CHECK(folder[0] == '\0', "no film: the chooser's own place");
+    chooser_start("relative.mkv", folder, sizeof folder);
+    CHECK(folder[0] == '\0', "a relative path: the chooser's own place");
+    chooser_start("/disk/a-folder-name-longer-than-sixteen/x.mkv", folder, 16);
+    CHECK(folder[0] == '\0', "a folder too long to hold: the chooser's own place");
 }
 
 /* --------------------------------------------------------- 5. damaged clips */
@@ -810,10 +1268,395 @@ static void check_as_a_whole(const char *av, bool clips)
     }
 }
 
+
+/* ------------------------------------------------- 9. the window (kui) */
+
+/*
+ * THE WINDOW, headless: the same app kui_run shows (main.c's
+ * video_app_def), driven the way a person and an agent drive it - kui's
+ * key and text events, and kui_act from an agent - with the state and
+ * the meaning tree checked, never the view's private parts. The film
+ * plays for real (the engine's threads, no sound card); only the window
+ * has no screen. Then its pictures, dark and light (golden.h).
+ */
+#define WIN_W 960
+#define WIN_H 600
+#define AGENT 7
+
+static uint64_t win_time = 1000;
+
+static void win_step(kui_app *a)
+{
+    win_time += 40;                     /* the player's tick each step */
+    struct kui_event none = { .size = sizeof none, .time_ms = win_time };
+    kui_app_tick(a, win_time);
+    kui_app_event(a, &none);
+    kui_app_frame(a, WIN_W, WIN_H);
+}
+
+/* Steps, napping between them, until `done` or `ms` of real time. */
+static bool win_until(kui_app *a, bool (*done)(void), unsigned ms)
+{
+    double end = seconds_now() + ms / 1000.0;
+    while (seconds_now() < end) {
+        win_step(a);
+        if (done())
+            return true;
+        nap_ms(10);
+    }
+    return done();
+}
+
+static void win_key(kui_app *a, uint32_t key, uint32_t mods)
+{
+    win_time += 5;
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .modifiers = mods, .time_ms = win_time };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static void win_text(kui_app *a, const char *text)
+{
+    win_time += 5;
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = (uint32_t)strlen(text), .time_ms = win_time };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static int win_act(kui_app *a, kui_id id, enum kui_source source)
+{
+    int r = kui_act(kui_app_ui(a), id, KUI_ACT_PRESS, source,
+                    source == KUI_SOURCE_AGENT ? AGENT : 0);
+    win_step(a);
+    return r;
+}
+
+static bool win_meaning_has(kui_app *a, const char *what)
+{
+    static char meaning[256 * 1024];
+    size_t n = kui_meaning(kui_app_ui(a), meaning, sizeof meaning);
+    if (n == 0 || n >= sizeof meaning)
+        return false;
+    meaning[n] = '\0';
+    return strstr(meaning, what) != NULL;
+}
+
+static bool have_picture(void) { return player_picture() != NULL; }
+static double step_from;
+static bool stepped_on(void)
+{
+    const struct picture *p = player_picture();
+    return p != NULL && p->pts > step_from + 1e-6;
+}
+
+static bool near_start(void)
+{
+    const struct picture *p = player_picture();
+    return p != NULL && p->pts - player_engine()->start < 0.5;
+}
+
+static bool stepped_back(void)
+{
+    const struct picture *p = player_picture();
+    return p != NULL && p->pts <= step_from + 1e-6;
+}
+
+/* State a scene set from outside: a message, so the view is described
+ * again (kui describes it only after one). */
+static void win_poke(kui_app *a)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = MSG_CHOICES, .source = KUI_SOURCE_PROGRAM };
+    kui_app_deliver(a, &m);
+    win_step(a);
+}
+static bool have_folder(void) { return player_playlist_at() >= 0; }
+static bool past_two(void) { return player_position() >= 1.5 && player_position() < 3.5; }
+static bool near_one(void) { return player_position() >= 0.5 && player_position() < 2.0; }
+
+static kui_app *win_open(const char *file, bool dark)
+{
+    player_reset();
+    ui_s.headless = true;
+    video_set_start_file(file);
+    struct kui_app_def def = video_app_def(WIN_W, WIN_H);
+    def.theme = kui_system_theme(dark);
+    kui_app *a = NULL;
+    int r = kui_app_create(&def, &a);
+    CHECK(r == 0, "the window, headless: %s", error_name(r < 0 ? -r : 0));
+    if (r < 0)
+        return NULL;
+    win_step(a);
+    return a;
+}
+
+static void win_close(kui_app *a)
+{
+    kui_app_destroy(a);
+    player_end();
+    player_reset();
+    video_set_start_file(NULL);
+}
+
+static void check_window(const char *av)
+{
+    char clip[1024];
+    snprintf(clip, sizeof clip, "%s/h264-aac-movtext.mp4", av);
+    struct stat st;
+    bool clips = stat(clip, &st) == 0;
+
+    /* The start page: no file, the person's commands for the person. */
+    kui_app *a = win_open(NULL, true);
+    if (a == NULL)
+        return;
+    CHECK(!player_loaded() && strcmp(kui_app_title(a), "Video Player") == 0,
+          "the start page: %s", kui_app_title(a));
+    CHECK(win_meaning_has(a, "No recent videos"), "the start page says so");
+    CHECK(win_act(a, ui_command_id(CMD_OPEN), KUI_SOURCE_AGENT) == -EACCES,
+          "an agent can't open files");
+    CHECK(win_act(a, ui_command_id(CMD_EXIT), KUI_SOURCE_AGENT) == -EACCES &&
+          !kui_app_done(a, NULL), "an agent can't close the window");
+    /* Ctrl+O: headless there is no chooser, so the typed path */
+    win_key(a, 'o', KUI_MOD_CTRL);
+    CHECK(ui_s.dialog == DIALOG_TYPED_OPEN, "Ctrl+O without a chooser: the typed path (%d)",
+          ui_s.dialog);
+    CHECK(kui_act_text(kui_app_ui(a), ui_dialog_child_id("field"), "/x", 2, KUI_SOURCE_AGENT,
+                       AGENT) == -EACCES, "an agent can't type a path to open");
+    if (clips) {
+        int r = kui_act_text(kui_app_ui(a), ui_dialog_child_id("field"), clip, strlen(clip),
+                             KUI_SOURCE_PERSON, 0);
+        win_step(a);
+        CHECK(r == 0 && strcmp(ui_s.typed_path, clip) == 0, "typing the path (%d)", r);
+        CHECK(win_act(a, ui_dialog_child_id("ok"), KUI_SOURCE_PERSON) == 0 && player_loaded(),
+              "Open with a typed path: %s", player_error());
+        win_key(a, 'w', KUI_MOD_CTRL);
+        CHECK(!player_loaded(), "Ctrl+W closes it");
+        CHECK(win_meaning_has(a, "h264-aac-movtext.mp4"), "the closed video is a recent one");
+    } else {
+        win_key(a, KUI_KEY_ESCAPE, 0);
+        CHECK(ui_s.dialog == DIALOG_NONE, "Esc closes the dialog");
+    }
+    win_close(a);
+    if (!clips) {
+        printf("video selftest: no clips: the window checks with a film skipped\n");
+        return;
+    }
+
+    /* A film: the person's keys and an agent's commands. */
+    a = win_open(clip, true);
+    if (a == NULL)
+        return;
+    CHECK(player_loaded() && win_until(a, have_picture, WAIT_LIMIT_MS), "the first picture");
+    CHECK(strcmp(kui_app_title(a), "h264-aac-movtext.mp4 - Video Player") == 0, "the title: %s",
+          kui_app_title(a));
+    CHECK(win_meaning_has(a, "Playing: h264-aac-movtext.mp4"), "the picture says what plays");
+    win_key(a, KUI_KEY_SPACE, 0);
+    CHECK(player_paused(), "Space pauses");
+    CHECK(win_act(a, ui_command_id(CMD_PLAY_PAUSE), KUI_SOURCE_AGENT) == 0 && !player_paused(),
+          "an agent may play");
+    CHECK(kui_act_value(kui_app_ui(a), ui_seek_id(), 25, KUI_SOURCE_AGENT, AGENT) == 0,
+          "an agent may seek with the bar");
+    win_step(a);
+    CHECK(win_until(a, past_two, WAIT_LIMIT_MS), "the bar seeked to 2.5 s (%.2f)",
+          player_position());
+    CHECK(win_act(a, ui_command_id(CMD_FULL_SCREEN), KUI_SOURCE_AGENT) == -EACCES &&
+          !ui_s.full_screen, "an agent can't take the screen");
+    CHECK(win_act(a, ui_command_id(CMD_SNAPSHOT), KUI_SOURCE_AGENT) == -EACCES,
+          "an agent can't save files");
+    win_key(a, KUI_KEY_F11, 0);
+    CHECK(ui_s.full_screen && kui_app_full_screen(a), "F11: full screen");
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK(!ui_s.full_screen && !kui_app_full_screen(a), "Esc leaves it");
+    /* typed letters */
+    bool muted = player_muted();
+    win_text(a, "m");
+    CHECK(player_muted() != muted, "M: mute on and off");
+    win_key(a, KUI_KEY_UP, 0);
+    CHECK(player_volume() == 5 && !player_muted(), "Up: louder (%u)", player_volume());
+    win_text(a, "]");
+    CHECK(player_speed_tenths() == 11, "]: faster (%d)", player_speed_tenths());
+    win_text(a, "\\");
+    CHECK(player_speed_tenths() == 10, "\\: normal speed");
+    win_text(a, "+");
+    CHECK(fabs(player_audio_delay() - 0.05) < 1e-6, "+: the sound later (%.3f)",
+          player_audio_delay());
+    win_text(a, "z");
+    CHECK(fabs(player_subs_delay() + 0.1) < 1e-6, "Z: the subtitles earlier");
+    win_text(a, "l");
+    CHECK(player_ab_a() >= 0, "L sets A");
+    win_until(a, past_two, 300);
+    nap_ms(400);
+    win_step(a);
+    win_text(a, "l");
+    double ab_a, ab_b;
+    CHECK(player_ab(&ab_a, &ab_b), "L again sets B (%.2f)", player_ab_a());
+    win_text(a, "l");
+    CHECK(!player_ab(NULL, NULL) && player_ab_a() < 0, "and again clears it");
+    /* a picture at a time */
+    win_key(a, KUI_KEY_SPACE, 0);
+    CHECK(player_paused(), "paused again");
+    win_key(a, KUI_KEY_HOME, 0);            /* steps from the start, not the clip's last picture */
+    CHECK(win_until(a, near_start, WAIT_LIMIT_MS), "Home: the first picture");
+    CHECK(player_paused(), "still paused at the start");
+    const struct picture *pic = player_picture();
+    double before = pic != NULL ? pic->pts : -1;
+    step_from = before;
+    win_text(a, ".");
+    CHECK(win_until(a, stepped_on, WAIT_LIMIT_MS) && player_paused(),
+          "'.': the next picture, still paused (%.3f after %.3f)",
+          player_picture() != NULL ? player_picture()->pts : -1, before);
+    double forward = player_picture() != NULL ? player_picture()->pts : -1;
+    step_from = before;
+    win_text(a, ",");
+    CHECK(win_until(a, stepped_back, WAIT_LIMIT_MS) && player_paused(),
+          "',': a picture back from %.3f to %.3f (a picture lasts %.3f; at %.3f)", forward, before,
+          player_engine()->frame_duration,
+          player_picture() != NULL ? player_picture()->pts : -1);
+    /* the picture's shape, through the Video menu as an agent */
+    int r = win_act(a, ui_menu_title_id(MENU_VIDEO), KUI_SOURCE_AGENT);
+    CHECK(r == 0 && ui_s.menu_open == MENU_VIDEO, "an agent may open a menu (%d: %s; open %d)",
+          r, kui_refusal(kui_app_ui(a)), ui_s.menu_open);
+    r = win_act(a, ui_menu_item_id(CMD_FILL), KUI_SOURCE_AGENT);
+    CHECK(r == 0 && player_fit() == FIT_FILL && ui_s.menu_open == MENU_NONE,
+          "and fill the window (%d: %s)", r, kui_refusal(kui_app_ui(a)));
+    win_key(a, 't', KUI_MOD_CTRL);
+    CHECK(player_rotation() == 90, "Ctrl+T turns it (%d)", player_rotation());
+    win_key(a, 't', KUI_MOD_CTRL | KUI_MOD_SHIFT);
+    CHECK(player_rotation() == 0, "Ctrl+Shift+T back");
+    /* Properties and Go to */
+    win_key(a, 'i', KUI_MOD_CTRL);
+    CHECK(ui_s.dialog == DIALOG_PROPERTIES && win_meaning_has(a, "h264"),
+          "Ctrl+I: the properties");
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK(ui_s.dialog == DIALOG_NONE, "Esc closes them");
+    win_key(a, 'g', KUI_MOD_CTRL);
+    CHECK(ui_s.dialog == DIALOG_GOTO, "Ctrl+G: Go to");
+    CHECK(kui_act_text(kui_app_ui(a), ui_dialog_child_id("field"), "0:01", 4, KUI_SOURCE_AGENT,
+                       AGENT) == 0, "an agent may type a time");
+    win_step(a);
+    CHECK(win_act(a, ui_dialog_child_id("ok"), KUI_SOURCE_AGENT) == 0 &&
+          ui_s.dialog == DIALOG_NONE, "and go there");
+    CHECK(win_until(a, near_one, WAIT_LIMIT_MS), "at 1 s (%.2f)", player_position());
+    win_key(a, 'g', KUI_MOD_CTRL);
+    kui_act_text(kui_app_ui(a), ui_dialog_child_id("field"), "9:99:99", 7, KUI_SOURCE_PERSON, 0);
+    win_step(a);
+    win_act(a, ui_dialog_child_id("ok"), KUI_SOURCE_PERSON);
+    CHECK(ui_s.dialog == DIALOG_GOTO && ui_s.goto_problem[0], "a time past the end is refused");
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    r = win_act(a, ui_command_id(CMD_SETTINGS), KUI_SOURCE_AGENT);
+    CHECK(r == -EACCES && ui_s.dialog == DIALOG_NONE, "an agent can't change the settings (%d)",
+          r);
+    /* the folder: read on a task, Page Down plays the next video */
+    CHECK(win_until(a, have_folder, WAIT_LIMIT_MS) && player_playlist()->count >= 2,
+          "the folder's videos (%zu)", player_playlist()->count);
+    long at = player_playlist_at();
+    if (at >= 0 && (size_t)(at + 1) < player_playlist()->count) {
+        char next[PLAYLIST_NAME_MAX];
+        snprintf(next, sizeof next, "%s", player_playlist()->names[at + 1]);
+        win_key(a, KUI_KEY_PAGE_DOWN, 0);
+        CHECK(strcmp(base_name(player_path()), next) == 0, "Page Down: %s (not %s)",
+              base_name(player_path()), next);
+    }
+    win_text(a, "p");
+    CHECK(ui_s.playlist_shown && win_meaning_has(a, "Videos in this folder"),
+          "P: the folder's videos at the side");
+    win_close(a);
+}
+
+/* The window's pictures: (scene, dark) hashed, and saved with
+ * --golden-disk. A changed hash is printed with the new number; the
+ * picture is looked at before the number here changes. */
+enum scene { SCENE_START, SCENE_RECENT, SCENE_MENU, SCENE_SETTINGS, SCENE_PAUSED, SCENE_COUNT };
+
+static int scene(const char *av, enum scene which, bool dark, struct gfx_surface *out)
+{
+    char clip[1024];
+    snprintf(clip, sizeof clip, "%s/h264-aac-movtext.mp4", av);
+    kui_app *a = win_open(which == SCENE_PAUSED ? clip : NULL, dark);
+    if (a == NULL)
+        return -ENOMEM;
+    static const struct recent recent[] = {
+        { "/home/kovi/Videos/Holiday at the sea.mkv", 1312.0, 2710.0 },
+        { "/home/kovi/Videos/Series/Episode 2.mp4", 0, 1495.0 },
+        { "/disk/Films/Night train.webm", 4402.0, 6020.0 },
+    };
+    switch (which) {
+    case SCENE_RECENT:
+        player_test_recent(recent, 3);
+        break;
+    case SCENE_MENU:
+        player_test_recent(recent, 3);
+        ui_s.menu_open = MENU_FILE;
+        break;
+    case SCENE_SETTINGS:
+        ui_s.dialog = DIALOG_SETTINGS;
+        break;
+    case SCENE_PAUSED:
+        player_pause(true);
+        if (!win_until(a, have_picture, WAIT_LIMIT_MS)) {
+            win_close(a);
+            return -ETIMEDOUT;
+        }
+        break;
+    default:
+        break;
+    }
+    player_test_quiet();
+    win_poke(a);
+    win_step(a);
+    int r = gfx_surface_alloc(out, WIN_W, WIN_H);
+    if (r == 0)
+        kui_paint(kui_app_ui(a), out, true);
+    win_close(a);
+    return r;
+}
+
+static void check_pictures(const char *av, bool clips)
+{
+    static const struct { const char *name; uint64_t dark, light; } scenes[SCENE_COUNT] = {
+        [SCENE_START]    = { "start",    0xbe7eb54e4c9ede01ull, 0x388c2fa66c602ab3ull },
+        [SCENE_RECENT]   = { "recent",   0x4077747a8fb87c1bull, 0x70cec5f1e71dbdbfull },
+        [SCENE_MENU]     = { "menu",     0xc0b18d5072231b0eull, 0x07615e8399ac2501ull },
+        [SCENE_SETTINGS] = { "settings", 0x0e362b2c7c894045ull, 0xfee801abf85e18f0ull },
+        [SCENE_PAUSED]   = { "paused",   0xa24b96ff4929ff40ull, 0x050d30dbc4220e57ull },
+    };
+    for (int i = 0; i < SCENE_COUNT; i++) {
+        if (i == SCENE_PAUSED && !clips)
+            continue;
+        for (int dark = 1; dark >= 0; dark--) {
+            struct gfx_surface s = { 0 };
+            int r = scene(av, (enum scene)i, dark, &s);
+            CHECK(r == 0, "the %s picture: %s", scenes[i].name, error_name(r < 0 ? -r : 0));
+            if (r < 0)
+                continue;
+            char name[48];
+            snprintf(name, sizeof name, "%s-%s", scenes[i].name, dark ? "dark" : "light");
+            CHECK(golden_check("video", name, &s, dark ? scenes[i].dark : scenes[i].light) == 0,
+                  "the %s picture", name);
+            gfx_surface_free(&s);
+        }
+    }
+}
+
 /* -------------------------------------------------------------- the run */
 
 int video_selftest(int argc, char **argv)
 {
+    /* --golden-disk (app.conf's selftest line): the pictures saved in the
+     * test disk's "Kovalen Golden", for a person to look at - only where
+     * the test disk is (its clips' folder), never on a person's disk. */
+    if (argc >= 3 && strcmp(argv[2], "--golden-disk") == 0) {
+        struct stat st;
+        if (stat(AV_DIR_DEFAULT, &st) == 0) {
+            int made = dir_create("/disk/Kovalen Golden");
+            if (made == 0 || made == -EEXIST)
+                golden_set_output("/disk/Kovalen Golden");
+        }
+        argv[2] = argv[1];
+        argv++;
+        argc--;
+    }
     const char *av = argc >= 3 ? argv[2] : AV_DIR_DEFAULT;
     const char *bad = argc >= 4 ? argv[3] : BAD_DIR_DEFAULT;
     if (argc > 4) {
@@ -823,6 +1666,9 @@ int video_selftest(int argc, char **argv)
     printf("video selftest: %d processors\n", av_cpu_count());
     check_subtitle_parsing();
     check_speed_parts();
+    check_resume_key();
+    check_chooser_request();
+    check_bitmap_subtitles();
 
     char list_path[1024];
     snprintf(list_path, sizeof list_path, "%s/list.txt", av);
@@ -844,10 +1690,16 @@ int video_selftest(int argc, char **argv)
         check_subtitle_tracks(av, "h264-aac-movtext.mp4", 1);
         check_subtitle_tracks(av, "h264-ac3-srt-ass.mkv", 2);
         check_subtitle_tracks(av, "vp8-vorbis-webvtt.webm", 1);
+        check_bitmap_clip(av, "h264-aac-pgs.mkv");
+        check_bitmap_clip(av, "h264-aac-dvdsub.mkv");
         check_external_srt(av);
         check_damaged(bad);
     }
     check_stops(av, list != NULL);
+    fflush(stdout);
+    check_window(av);
+    fflush(stdout);
+    check_pictures(av, list != NULL);
     fflush(stdout);
     check_as_a_whole(av, list != NULL);
     if (failures != 0) {
