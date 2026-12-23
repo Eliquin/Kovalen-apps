@@ -1,12 +1,12 @@
 /*
- * view.c - the picture into the window, and the few shapes the controls
- * need.
+ * view.c - the picture's scaling and the subtitles' text (picture.c puts
+ * them in the window).
  *
  * THE PICTURE: libswscale converts the decoded picture (yuv420p,
  * yuv420p10, nv12...) to the window's pixels (B, G, R, X: BGR0) and
- * scales it in one pass, writing straight into the frame of the window's
- * shared buffer that the desktop is not showing (wm.h, WM_FLAG_FLIP) - no
- * copy in between. Its shape is kept (the pixels' own shape too: DVDs and
+ * scales it in one pass, into the buffer picture.c keeps for the picture
+ * shown (made once per new picture; kui's redraws of the controls over it
+ * copy from there and never scale again). Its shape is kept (the pixels' own shape too: DVDs and
  * some TV recordings have non-square pixels); what is left of the window
  * is black.
  *
@@ -152,112 +152,37 @@ static int wrap_lines(const struct gfx_font *font, const char *text, int32_t wid
     return count;
 }
 
-void draw_subtitle(struct gfx_surface *s, struct gfx_rect area, int32_t bottom, const char *text)
+void draw_subtitle(struct gfx_surface *s, struct gfx_rect area, int32_t bottom, const char *text,
+                   int size_percent, bool box)
 {
-    /* Big enough to read from the sofa: 28 px from about 600 px high. */
-    const struct gfx_font *font = gfx_font_get(GFX_FONT_SANS_BOLD, area.h >= 600 ? 28 : 20);
-    int32_t outline = area.h >= 600 ? 2 : 1;
+    /* Big enough to read from the sofa: 28 px from about 600 px high,
+     * then the person's size (Settings: 75 % to 200 %). */
+    int32_t base = area.h >= 600 ? 28 : 20;
+    if (size_percent < 50 || size_percent > 300)
+        size_percent = 100;
+    int32_t px = base * size_percent / 100;
+    if (px < 12)
+        px = 12;
+    if (px > 96)
+        px = 96;
+    const struct gfx_font *font = gfx_font_get(GFX_FONT_SANS_BOLD, px);
+    int32_t outline = px >= 26 ? 2 : 1;
     const char *starts[8];
     size_t lengths[8];
     int lines = wrap_lines(font, text, area.w * 9 / 10, starts, lengths, 8);
     int32_t y = bottom - lines * font->line_height;
     for (int i = 0; i < lines; i++) {
         int32_t w = gfx_text_width_n(font, starts[i], lengths[i]);
-        outlined(s, font, area.x + (area.w - w) / 2, y, starts[i], lengths[i], outline);
+        int32_t x = area.x + (area.w - w) / 2;
+        if (box) {
+            /* the line on a dark box (easier on a busy picture) */
+            int32_t pad = font->line_height / 5 + 2;
+            gfx_fill_rect(s, gfx_rect_make(x - pad, y, w + 2 * pad, font->line_height),
+                          gfx_rgba(0, 0, 0, 0xB8));
+            gfx_draw_text_n(s, font, x, y, starts[i], lengths[i], gfx_rgb(0xFF, 0xFF, 0xFF));
+        } else {
+            outlined(s, font, x, y, starts[i], lengths[i], outline);
+        }
         y += font->line_height;
-    }
-}
-
-/* ---------------------------------------------------------------- icons */
-
-/* A convex polygon (points in the unit square, clockwise) filled at
- * (x, y), size x size, with smooth edges (16 samples a pixel). */
-static void fill_poly(struct gfx_surface *s, const float *px, const float *py, int n, int32_t x,
-                      int32_t y, int32_t size, uint32_t color)
-{
-    enum { MAX = 48 };
-    uint8_t mask[MAX * MAX];
-    if (size <= 0 || size > MAX)
-        return;
-    for (int32_t j = 0; j < size; j++)
-        for (int32_t i = 0; i < size; i++) {
-            int hits = 0;
-            for (int sy = 0; sy < 4; sy++)
-                for (int sx = 0; sx < 4; sx++) {
-                    float u = (i + (sx + 0.5f) / 4) / size, v = (j + (sy + 0.5f) / 4) / size;
-                    bool in = true;
-                    for (int k = 0; k < n && in; k++) {
-                        int l = (k + 1) % n;
-                        in = (px[l] - px[k]) * (v - py[k]) - (py[l] - py[k]) * (u - px[k]) >= 0;
-                    }
-                    hits += in;
-                }
-            mask[j * size + i] = (uint8_t)(hits * 255 / 16);
-        }
-    gfx_fill_mask(s, x, y, mask, size, size, size, color);
-}
-
-void draw_icon(struct gfx_surface *s, enum video_icon icon, int32_t x, int32_t y, int32_t size,
-               uint32_t color)
-{
-    switch (icon) {
-    case VIDEO_ICON_PLAY: {
-        static const float px[] = { 0.28f, 0.84f, 0.28f }, py[] = { 0.14f, 0.5f, 0.86f };
-        fill_poly(s, px, py, 3, x, y, size, color);
-        break;
-    }
-    case VIDEO_ICON_PAUSE:
-        gfx_fill_round_rect(s, gfx_rect_make(x + size * 24 / 100, y + size * 16 / 100,
-                                             size * 18 / 100, size * 68 / 100), 2, color);
-        gfx_fill_round_rect(s, gfx_rect_make(x + size * 58 / 100, y + size * 16 / 100,
-                                             size * 18 / 100, size * 68 / 100), 2, color);
-        break;
-    case VIDEO_ICON_SPEAKER: {
-        static const float px[] = { 0.3f, 0.56f, 0.56f, 0.3f }, py[] = { 0.36f, 0.12f, 0.88f, 0.64f };
-        gfx_fill_rect(s, gfx_rect_make(x + size / 10, y + size * 36 / 100, size / 5 + 1,
-                                       size * 28 / 100), color);
-        fill_poly(s, px, py, 4, x, y, size, color);
-        break;
-    }
-    case VIDEO_ICON_FULLSCREEN:
-    case VIDEO_ICON_WINDOWED: {
-        /* Four corners: pointing out (full screen) or in (back). */
-        float a = size * 0.2f, b = size * 0.8f, l = size * 0.22f;
-        bool out = icon == VIDEO_ICON_FULLSCREEN;
-        float cx[4] = { a, b, a, b }, cy[4] = { a, a, b, b };
-        for (int i = 0; i < 4; i++) {
-            float sx = (i % 2 == 0) == out ? 1 : -1, sy = (i < 2) == out ? 1 : -1;
-            float ox = x + cx[i] + (out ? 0 : -sx * l), oy = y + cy[i] + (out ? 0 : -sy * l);
-            gfx_draw_line_smooth(s, ox, oy, ox + sx * l, oy, 2.0f, color);
-            gfx_draw_line_smooth(s, ox, oy, ox, oy + sy * l, 2.0f, color);
-        }
-        break;
-    }
-    }
-}
-
-/* The speaker's waves (as Music draws them): one or two arcs, or a cross. */
-void draw_waves(struct gfx_surface *s, struct gfx_rect r, uint32_t color, bool muted,
-                unsigned volume)
-{
-    float cx = r.x + r.w * 0.62f, cy = r.y + r.h * 0.5f;
-    if (muted) {
-        float d = r.w * 0.12f, x = cx + r.w * 0.14f;
-        gfx_draw_line_smooth(s, x - d, cy - d, x + d, cy + d, 2.0f, color);
-        gfx_draw_line_smooth(s, x - d, cy + d, x + d, cy - d, 2.0f, color);
-        return;
-    }
-    int waves = volume == 0 ? 0 : volume < 40 ? 1 : 2;
-    for (int i = 0; i < waves; i++) {
-        float rad = r.w * (0.14f + 0.13f * i);
-        float px = cx + rad * 0.5f, py = cy - rad * 0.866f;
-        static const float c[4] = { 0.5f, 0.92f, 0.92f, 0.5f };
-        static const float sn[4] = { -0.866f, -0.38f, 0.38f, 0.866f };
-        for (int k = 1; k < 4; k++) {
-            float qx = cx + rad * c[k], qy = cy + rad * sn[k];
-            gfx_draw_line_smooth(s, px, py, qx, qy, 1.8f, color);
-            px = qx;
-            py = qy;
-        }
     }
 }

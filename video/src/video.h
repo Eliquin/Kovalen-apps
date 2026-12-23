@@ -14,10 +14,10 @@
  *   subs.c      subtitles: text out of SRT/ASS/WebVTT/mov_text, an
  *               external .srt beside the file (UTF-8, or Latin-1)
  *   bitmap.c    picture subtitles (PGS, DVD): kept, found, drawn scaled
- *   view.c      drawing: the picture scaled into the window's frame by
- *               libswscale, black bars, subtitles, the controls
+ *   view.c      the picture scaled by libswscale; the subtitles' text
  *   resume.c    the key a film's place is remembered under
- *   main.c      the window, the keys and the mouse, settings, resume
+ *   main.c, player.c, ui.c, picture.c, icons.c, playlist.c: the window on
+ *               Kovalen UI (ui.h has the map)
  *   selftest.c  video --selftest (headless) and video --bench FILE
  *
  * THREADS AND LOCKS
@@ -164,6 +164,8 @@ long resume_find(const char *const *entries, size_t count, const char *key, cons
  * chose; also when it would not fit in `size`). */
 const char *chooser_types(void);
 void chooser_start(const char *path, char *out, size_t size);
+/* The window and its test (main.c); 0 or an exit code. */
+int  video_window(const char *file, bool test);
 
 /* --------------------------------------------------------------- stretch.c */
 
@@ -239,6 +241,14 @@ struct track {
     char label[96];                     /* "2: English, AC-3 5.1"                   */
 };
 
+/* A chapter (the file's own marks: a film's scenes, an episode's intro
+ * and credits), from its start in seconds from the file's start. */
+#define VIDEO_CHAPTERS_MAX  64
+struct chapter {
+    double start;
+    char   title[64];                   /* the file's title, or "Chapter N" */
+};
+
 /* Subtitle choice: an index into the file's streams, or these. */
 #define SUB_OFF       (-1)
 #define SUB_EXTERNAL  (-2)
@@ -290,6 +300,18 @@ struct engine {
     struct engine_options opt;
     char             video_codec[32], audio_codec[32];
     bool             video_missing;     /* a video stream we have no decoder for    */
+    /* For the person (Properties): the container, the bit rate, the
+     * picture's frame rate and format, the sound's rate and channels. */
+    char             container[48];
+    int64_t          bit_rate;          /* bits per second, 0: unknown              */
+    double           frame_rate;        /* 0: unknown                               */
+    char             pixel_format[24];
+    int              audio_rate, audio_channels;
+    int              rotation;          /* the picture is shown turned clockwise by
+                                           this (0, 90, 180, 270: a phone's video,
+                                           its display matrix)                     */
+    struct chapter   chapters[VIDEO_CHAPTERS_MAX];
+    int              chapter_count;
 
     pthread_t        reader, video_thread, audio_thread;
     bool             started_reader, started_video, started_audio;
@@ -371,6 +393,20 @@ void engine_speed(struct engine *e, double speed);
 void engine_next_audio(struct engine *e, char *out, size_t size);
 void engine_next_subtitle(struct engine *e, char *out, size_t size);
 void engine_choose_subtitle(struct engine *e, int choice);
+/* Play the sound track that is the file's stream `index` (one of
+ * audio_tracks); false when it isn't one. Where it is now, the new track
+ * goes on. */
+bool engine_choose_audio(struct engine *e, int index);
+/* The sound track playing (a stream index, -1: none) and the subtitle
+ * choice (a stream, SUB_OFF or SUB_EXTERNAL), as last asked for. */
+int  engine_audio_now(struct engine *e);
+int  engine_sub_now(struct engine *e);
+/* Subtitles from an .srt the person chose (its bytes): they replace the
+ * file beside the video and are shown. The number read, or -1 (nothing
+ * in it, or no memory: the old ones stay). */
+long engine_load_srt(struct engine *e, const char *data, size_t size, bool *latin1);
+/* The chapter playing at `position` (seconds from the start), -1: none. */
+int  engine_chapter_at(const struct engine *e, double position);
 /* The subtitle text on at media time t (0: none). */
 size_t engine_subtitle(struct engine *e, double t, char *out, size_t size);
 /* The picture subtitle shown at `t` (a bitmap track chosen): its id, 0
@@ -406,15 +442,10 @@ void picture_fit(const AVFrame *f, AVRational stream_sar, int32_t w, int32_t h,
 int  scale_into(struct scaler *sc, const AVFrame *src, uint32_t *dst, int32_t stride,
                 int32_t pw, int32_t ph);
 
-/* Subtitle text, outlined, centred in `area`, its last line ending at y
- * = bottom (long lines wrapped). */
-void draw_subtitle(struct gfx_surface *s, struct gfx_rect area, int32_t bottom, const char *text);
-
-enum video_icon { VIDEO_ICON_PLAY, VIDEO_ICON_PAUSE, VIDEO_ICON_SPEAKER, VIDEO_ICON_FULLSCREEN,
-                  VIDEO_ICON_WINDOWED };
-void draw_icon(struct gfx_surface *s, enum video_icon icon, int32_t x, int32_t y, int32_t size,
-               uint32_t color);
-void draw_waves(struct gfx_surface *s, struct gfx_rect r, uint32_t color, bool muted,
-                unsigned volume);
+/* Subtitle text, outlined (or on a dark box), centred in `area`, its
+ * last line ending at y = bottom (long lines wrapped); size_percent the
+ * person's text size (100: the default). Drawn inside s's clip. */
+void draw_subtitle(struct gfx_surface *s, struct gfx_rect area, int32_t bottom, const char *text,
+                   int size_percent, bool box);
 
 #endif

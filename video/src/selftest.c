@@ -72,6 +72,9 @@
 #include "kovalen.h"
 #include "wm/wm.h"
 #include "wm/choose.h"
+#include "golden.h"
+#include "gfx/system.h"
+#include "ui.h"
 
 #define AV_DIR_DEFAULT  "/disk/Kovalen/av"
 #define BAD_DIR_DEFAULT "/disk/Kovalen/avbad"
@@ -1216,10 +1219,395 @@ static void check_as_a_whole(const char *av, bool clips)
     }
 }
 
+
+/* ------------------------------------------------- 9. the window (kui) */
+
+/*
+ * THE WINDOW, headless: the same app kui_run shows (main.c's
+ * video_app_def), driven the way a person and an agent drive it - kui's
+ * key and text events, and kui_act from an agent - with the state and
+ * the meaning tree checked, never the view's private parts. The film
+ * plays for real (the engine's threads, no sound card); only the window
+ * has no screen. Then its pictures, dark and light (golden.h).
+ */
+#define WIN_W 960
+#define WIN_H 600
+#define AGENT 7
+
+static uint64_t win_time = 1000;
+
+static void win_step(kui_app *a)
+{
+    win_time += 40;                     /* the player's tick each step */
+    struct kui_event none = { .size = sizeof none, .time_ms = win_time };
+    kui_app_tick(a, win_time);
+    kui_app_event(a, &none);
+    kui_app_frame(a, WIN_W, WIN_H);
+}
+
+/* Steps, napping between them, until `done` or `ms` of real time. */
+static bool win_until(kui_app *a, bool (*done)(void), unsigned ms)
+{
+    double end = seconds_now() + ms / 1000.0;
+    while (seconds_now() < end) {
+        win_step(a);
+        if (done())
+            return true;
+        nap_ms(10);
+    }
+    return done();
+}
+
+static void win_key(kui_app *a, uint32_t key, uint32_t mods)
+{
+    win_time += 5;
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .modifiers = mods, .time_ms = win_time };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static void win_text(kui_app *a, const char *text)
+{
+    win_time += 5;
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_TEXT, .text = text,
+                           .text_len = (uint32_t)strlen(text), .time_ms = win_time };
+    kui_app_event(a, &e);
+    win_step(a);
+}
+
+static int win_act(kui_app *a, kui_id id, enum kui_source source)
+{
+    int r = kui_act(kui_app_ui(a), id, KUI_ACT_PRESS, source,
+                    source == KUI_SOURCE_AGENT ? AGENT : 0);
+    win_step(a);
+    return r;
+}
+
+static bool win_meaning_has(kui_app *a, const char *what)
+{
+    static char meaning[256 * 1024];
+    size_t n = kui_meaning(kui_app_ui(a), meaning, sizeof meaning);
+    if (n == 0 || n >= sizeof meaning)
+        return false;
+    meaning[n] = '\0';
+    return strstr(meaning, what) != NULL;
+}
+
+static bool have_picture(void) { return player_picture() != NULL; }
+static double step_from;
+static bool stepped_on(void)
+{
+    const struct picture *p = player_picture();
+    return p != NULL && p->pts > step_from + 1e-6;
+}
+
+static bool near_start(void)
+{
+    const struct picture *p = player_picture();
+    return p != NULL && p->pts - player_engine()->start < 0.5;
+}
+
+static bool stepped_back(void)
+{
+    const struct picture *p = player_picture();
+    return p != NULL && p->pts <= step_from + 1e-6;
+}
+
+/* State a scene set from outside: a message, so the view is described
+ * again (kui describes it only after one). */
+static void win_poke(kui_app *a)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = MSG_CHOICES, .source = KUI_SOURCE_PROGRAM };
+    kui_app_deliver(a, &m);
+    win_step(a);
+}
+static bool have_folder(void) { return player_playlist_at() >= 0; }
+static bool past_two(void) { return player_position() >= 1.5 && player_position() < 3.5; }
+static bool near_one(void) { return player_position() >= 0.5 && player_position() < 2.0; }
+
+static kui_app *win_open(const char *file, bool dark)
+{
+    player_reset();
+    ui_s.headless = true;
+    video_set_start_file(file);
+    struct kui_app_def def = video_app_def(WIN_W, WIN_H);
+    def.theme = kui_system_theme(dark);
+    kui_app *a = NULL;
+    int r = kui_app_create(&def, &a);
+    CHECK(r == 0, "the window, headless: %s", error_name(r < 0 ? -r : 0));
+    if (r < 0)
+        return NULL;
+    win_step(a);
+    return a;
+}
+
+static void win_close(kui_app *a)
+{
+    kui_app_destroy(a);
+    player_end();
+    player_reset();
+    video_set_start_file(NULL);
+}
+
+static void check_window(const char *av)
+{
+    char clip[1024];
+    snprintf(clip, sizeof clip, "%s/h264-aac-movtext.mp4", av);
+    struct stat st;
+    bool clips = stat(clip, &st) == 0;
+
+    /* The start page: no file, the person's commands for the person. */
+    kui_app *a = win_open(NULL, true);
+    if (a == NULL)
+        return;
+    CHECK(!player_loaded() && strcmp(kui_app_title(a), "Video Player") == 0,
+          "the start page: %s", kui_app_title(a));
+    CHECK(win_meaning_has(a, "No recent videos"), "the start page says so");
+    CHECK(win_act(a, ui_command_id(CMD_OPEN), KUI_SOURCE_AGENT) == -EACCES,
+          "an agent can't open files");
+    CHECK(win_act(a, ui_command_id(CMD_EXIT), KUI_SOURCE_AGENT) == -EACCES &&
+          !kui_app_done(a, NULL), "an agent can't close the window");
+    /* Ctrl+O: headless there is no chooser, so the typed path */
+    win_key(a, 'o', KUI_MOD_CTRL);
+    CHECK(ui_s.dialog == DIALOG_TYPED_OPEN, "Ctrl+O without a chooser: the typed path (%d)",
+          ui_s.dialog);
+    CHECK(kui_act_text(kui_app_ui(a), ui_dialog_child_id("field"), "/x", 2, KUI_SOURCE_AGENT,
+                       AGENT) == -EACCES, "an agent can't type a path to open");
+    if (clips) {
+        int r = kui_act_text(kui_app_ui(a), ui_dialog_child_id("field"), clip, strlen(clip),
+                             KUI_SOURCE_PERSON, 0);
+        win_step(a);
+        CHECK(r == 0 && strcmp(ui_s.typed_path, clip) == 0, "typing the path (%d)", r);
+        CHECK(win_act(a, ui_dialog_child_id("ok"), KUI_SOURCE_PERSON) == 0 && player_loaded(),
+              "Open with a typed path: %s", player_error());
+        win_key(a, 'w', KUI_MOD_CTRL);
+        CHECK(!player_loaded(), "Ctrl+W closes it");
+        CHECK(win_meaning_has(a, "h264-aac-movtext.mp4"), "the closed video is a recent one");
+    } else {
+        win_key(a, KUI_KEY_ESCAPE, 0);
+        CHECK(ui_s.dialog == DIALOG_NONE, "Esc closes the dialog");
+    }
+    win_close(a);
+    if (!clips) {
+        printf("video selftest: no clips: the window checks with a film skipped\n");
+        return;
+    }
+
+    /* A film: the person's keys and an agent's commands. */
+    a = win_open(clip, true);
+    if (a == NULL)
+        return;
+    CHECK(player_loaded() && win_until(a, have_picture, WAIT_LIMIT_MS), "the first picture");
+    CHECK(strcmp(kui_app_title(a), "h264-aac-movtext.mp4 - Video Player") == 0, "the title: %s",
+          kui_app_title(a));
+    CHECK(win_meaning_has(a, "Playing: h264-aac-movtext.mp4"), "the picture says what plays");
+    win_key(a, KUI_KEY_SPACE, 0);
+    CHECK(player_paused(), "Space pauses");
+    CHECK(win_act(a, ui_command_id(CMD_PLAY_PAUSE), KUI_SOURCE_AGENT) == 0 && !player_paused(),
+          "an agent may play");
+    CHECK(kui_act_value(kui_app_ui(a), ui_seek_id(), 25, KUI_SOURCE_AGENT, AGENT) == 0,
+          "an agent may seek with the bar");
+    win_step(a);
+    CHECK(win_until(a, past_two, WAIT_LIMIT_MS), "the bar seeked to 2.5 s (%.2f)",
+          player_position());
+    CHECK(win_act(a, ui_command_id(CMD_FULL_SCREEN), KUI_SOURCE_AGENT) == -EACCES &&
+          !ui_s.full_screen, "an agent can't take the screen");
+    CHECK(win_act(a, ui_command_id(CMD_SNAPSHOT), KUI_SOURCE_AGENT) == -EACCES,
+          "an agent can't save files");
+    win_key(a, KUI_KEY_F11, 0);
+    CHECK(ui_s.full_screen && kui_app_full_screen(a), "F11: full screen");
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK(!ui_s.full_screen && !kui_app_full_screen(a), "Esc leaves it");
+    /* typed letters */
+    bool muted = player_muted();
+    win_text(a, "m");
+    CHECK(player_muted() != muted, "M: mute on and off");
+    win_key(a, KUI_KEY_UP, 0);
+    CHECK(player_volume() == 5 && !player_muted(), "Up: louder (%u)", player_volume());
+    win_text(a, "]");
+    CHECK(player_speed_tenths() == 11, "]: faster (%d)", player_speed_tenths());
+    win_text(a, "\\");
+    CHECK(player_speed_tenths() == 10, "\\: normal speed");
+    win_text(a, "+");
+    CHECK(fabs(player_audio_delay() - 0.05) < 1e-6, "+: the sound later (%.3f)",
+          player_audio_delay());
+    win_text(a, "z");
+    CHECK(fabs(player_subs_delay() + 0.1) < 1e-6, "Z: the subtitles earlier");
+    win_text(a, "l");
+    CHECK(player_ab_a() >= 0, "L sets A");
+    win_until(a, past_two, 300);
+    nap_ms(400);
+    win_step(a);
+    win_text(a, "l");
+    double ab_a, ab_b;
+    CHECK(player_ab(&ab_a, &ab_b), "L again sets B (%.2f)", player_ab_a());
+    win_text(a, "l");
+    CHECK(!player_ab(NULL, NULL) && player_ab_a() < 0, "and again clears it");
+    /* a picture at a time */
+    win_key(a, KUI_KEY_SPACE, 0);
+    CHECK(player_paused(), "paused again");
+    win_key(a, KUI_KEY_HOME, 0);            /* steps from the start, not the clip's last picture */
+    CHECK(win_until(a, near_start, WAIT_LIMIT_MS), "Home: the first picture");
+    CHECK(player_paused(), "still paused at the start");
+    const struct picture *pic = player_picture();
+    double before = pic != NULL ? pic->pts : -1;
+    step_from = before;
+    win_text(a, ".");
+    CHECK(win_until(a, stepped_on, WAIT_LIMIT_MS) && player_paused(),
+          "'.': the next picture, still paused (%.3f after %.3f)",
+          player_picture() != NULL ? player_picture()->pts : -1, before);
+    double forward = player_picture() != NULL ? player_picture()->pts : -1;
+    step_from = before;
+    win_text(a, ",");
+    CHECK(win_until(a, stepped_back, WAIT_LIMIT_MS) && player_paused(),
+          "',': a picture back from %.3f to %.3f (a picture lasts %.3f; at %.3f)", forward, before,
+          player_engine()->frame_duration,
+          player_picture() != NULL ? player_picture()->pts : -1);
+    /* the picture's shape, through the Video menu as an agent */
+    int r = win_act(a, ui_menu_title_id(MENU_VIDEO), KUI_SOURCE_AGENT);
+    CHECK(r == 0 && ui_s.menu_open == MENU_VIDEO, "an agent may open a menu (%d: %s; open %d)",
+          r, kui_refusal(kui_app_ui(a)), ui_s.menu_open);
+    r = win_act(a, ui_menu_item_id(CMD_FILL), KUI_SOURCE_AGENT);
+    CHECK(r == 0 && player_fit() == FIT_FILL && ui_s.menu_open == MENU_NONE,
+          "and fill the window (%d: %s)", r, kui_refusal(kui_app_ui(a)));
+    win_key(a, 't', KUI_MOD_CTRL);
+    CHECK(player_rotation() == 90, "Ctrl+T turns it (%d)", player_rotation());
+    win_key(a, 't', KUI_MOD_CTRL | KUI_MOD_SHIFT);
+    CHECK(player_rotation() == 0, "Ctrl+Shift+T back");
+    /* Properties and Go to */
+    win_key(a, 'i', KUI_MOD_CTRL);
+    CHECK(ui_s.dialog == DIALOG_PROPERTIES && win_meaning_has(a, "h264"),
+          "Ctrl+I: the properties");
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK(ui_s.dialog == DIALOG_NONE, "Esc closes them");
+    win_key(a, 'g', KUI_MOD_CTRL);
+    CHECK(ui_s.dialog == DIALOG_GOTO, "Ctrl+G: Go to");
+    CHECK(kui_act_text(kui_app_ui(a), ui_dialog_child_id("field"), "0:01", 4, KUI_SOURCE_AGENT,
+                       AGENT) == 0, "an agent may type a time");
+    win_step(a);
+    CHECK(win_act(a, ui_dialog_child_id("ok"), KUI_SOURCE_AGENT) == 0 &&
+          ui_s.dialog == DIALOG_NONE, "and go there");
+    CHECK(win_until(a, near_one, WAIT_LIMIT_MS), "at 1 s (%.2f)", player_position());
+    win_key(a, 'g', KUI_MOD_CTRL);
+    kui_act_text(kui_app_ui(a), ui_dialog_child_id("field"), "9:99:99", 7, KUI_SOURCE_PERSON, 0);
+    win_step(a);
+    win_act(a, ui_dialog_child_id("ok"), KUI_SOURCE_PERSON);
+    CHECK(ui_s.dialog == DIALOG_GOTO && ui_s.goto_problem[0], "a time past the end is refused");
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    r = win_act(a, ui_command_id(CMD_SETTINGS), KUI_SOURCE_AGENT);
+    CHECK(r == -EACCES && ui_s.dialog == DIALOG_NONE, "an agent can't change the settings (%d)",
+          r);
+    /* the folder: read on a task, Page Down plays the next video */
+    CHECK(win_until(a, have_folder, WAIT_LIMIT_MS) && player_playlist()->count >= 2,
+          "the folder's videos (%zu)", player_playlist()->count);
+    long at = player_playlist_at();
+    if (at >= 0 && (size_t)(at + 1) < player_playlist()->count) {
+        char next[PLAYLIST_NAME_MAX];
+        snprintf(next, sizeof next, "%s", player_playlist()->names[at + 1]);
+        win_key(a, KUI_KEY_PAGE_DOWN, 0);
+        CHECK(strcmp(base_name(player_path()), next) == 0, "Page Down: %s (not %s)",
+              base_name(player_path()), next);
+    }
+    win_text(a, "p");
+    CHECK(ui_s.playlist_shown && win_meaning_has(a, "Videos in this folder"),
+          "P: the folder's videos at the side");
+    win_close(a);
+}
+
+/* The window's pictures: (scene, dark) hashed, and saved with
+ * --golden-disk. A changed hash is printed with the new number; the
+ * picture is looked at before the number here changes. */
+enum scene { SCENE_START, SCENE_RECENT, SCENE_MENU, SCENE_SETTINGS, SCENE_PAUSED, SCENE_COUNT };
+
+static int scene(const char *av, enum scene which, bool dark, struct gfx_surface *out)
+{
+    char clip[1024];
+    snprintf(clip, sizeof clip, "%s/h264-aac-movtext.mp4", av);
+    kui_app *a = win_open(which == SCENE_PAUSED ? clip : NULL, dark);
+    if (a == NULL)
+        return -ENOMEM;
+    static const struct recent recent[] = {
+        { "/home/kovi/Videos/Holiday at the sea.mkv", 1312.0, 2710.0 },
+        { "/home/kovi/Videos/Series/Episode 2.mp4", 0, 1495.0 },
+        { "/disk/Films/Night train.webm", 4402.0, 6020.0 },
+    };
+    switch (which) {
+    case SCENE_RECENT:
+        player_test_recent(recent, 3);
+        break;
+    case SCENE_MENU:
+        player_test_recent(recent, 3);
+        ui_s.menu_open = MENU_FILE;
+        break;
+    case SCENE_SETTINGS:
+        ui_s.dialog = DIALOG_SETTINGS;
+        break;
+    case SCENE_PAUSED:
+        player_pause(true);
+        if (!win_until(a, have_picture, WAIT_LIMIT_MS)) {
+            win_close(a);
+            return -ETIMEDOUT;
+        }
+        break;
+    default:
+        break;
+    }
+    player_test_quiet();
+    win_poke(a);
+    win_step(a);
+    int r = gfx_surface_alloc(out, WIN_W, WIN_H);
+    if (r == 0)
+        kui_paint(kui_app_ui(a), out, true);
+    win_close(a);
+    return r;
+}
+
+static void check_pictures(const char *av, bool clips)
+{
+    static const struct { const char *name; uint64_t dark, light; } scenes[SCENE_COUNT] = {
+        [SCENE_START]    = { "start",    0xbe7eb54e4c9ede01ull, 0x388c2fa66c602ab3ull },
+        [SCENE_RECENT]   = { "recent",   0x4077747a8fb87c1bull, 0x70cec5f1e71dbdbfull },
+        [SCENE_MENU]     = { "menu",     0xc0b18d5072231b0eull, 0x07615e8399ac2501ull },
+        [SCENE_SETTINGS] = { "settings", 0x0e362b2c7c894045ull, 0xfee801abf85e18f0ull },
+        [SCENE_PAUSED]   = { "paused",   0xa24b96ff4929ff40ull, 0x050d30dbc4220e57ull },
+    };
+    for (int i = 0; i < SCENE_COUNT; i++) {
+        if (i == SCENE_PAUSED && !clips)
+            continue;
+        for (int dark = 1; dark >= 0; dark--) {
+            struct gfx_surface s = { 0 };
+            int r = scene(av, (enum scene)i, dark, &s);
+            CHECK(r == 0, "the %s picture: %s", scenes[i].name, error_name(r < 0 ? -r : 0));
+            if (r < 0)
+                continue;
+            char name[48];
+            snprintf(name, sizeof name, "%s-%s", scenes[i].name, dark ? "dark" : "light");
+            CHECK(golden_check("video", name, &s, dark ? scenes[i].dark : scenes[i].light) == 0,
+                  "the %s picture", name);
+            gfx_surface_free(&s);
+        }
+    }
+}
+
 /* -------------------------------------------------------------- the run */
 
 int video_selftest(int argc, char **argv)
 {
+    /* --golden-disk (app.conf's selftest line): the pictures saved in the
+     * test disk's "Kovalen Golden", for a person to look at - only where
+     * the test disk is (its clips' folder), never on a person's disk. */
+    if (argc >= 3 && strcmp(argv[2], "--golden-disk") == 0) {
+        struct stat st;
+        if (stat(AV_DIR_DEFAULT, &st) == 0) {
+            int made = dir_create("/disk/Kovalen Golden");
+            if (made == 0 || made == -EEXIST)
+                golden_set_output("/disk/Kovalen Golden");
+        }
+        argv[2] = argv[1];
+        argv++;
+        argc--;
+    }
     const char *av = argc >= 3 ? argv[2] : AV_DIR_DEFAULT;
     const char *bad = argc >= 4 ? argv[3] : BAD_DIR_DEFAULT;
     if (argc > 4) {
@@ -1259,6 +1647,10 @@ int video_selftest(int argc, char **argv)
         check_damaged(bad);
     }
     check_stops(av, list != NULL);
+    fflush(stdout);
+    check_window(av);
+    fflush(stdout);
+    check_pictures(av, list != NULL);
     fflush(stdout);
     check_as_a_whole(av, list != NULL);
     if (failures != 0) {

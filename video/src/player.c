@@ -1,0 +1,1967 @@
+/*
+ * player.c - the Video Player's state and update: what each message and
+ * command does.
+ *
+ * THE CLOCK. While a film plays the window asks for a message per screen
+ * refresh (kui_frames, MSG_FRAME, with the time that refresh is shown):
+ * the picture due then is picked (engine_pick, the sound's clock, plus
+ * the person's audio delay) and, if it is a new one, the picture element
+ * is drawn again - one refresh, one picture, never a queue of them. A
+ * 40 ms timer (MSG_TICK) does the rest: the end of the file, the A-B
+ * repeat, the controls hiding, the messages going, the seek bar's time -
+ * and picks pictures too while the window is hidden (no refreshes come
+ * then, but the decoder must not wait for a window nobody sees).
+ *
+ * THE FOLDER. Opening a file reads its folder's other videos on a kui
+ * task (playlist.c): Next / Previous and the list at the side, and with
+ * "Play the next video" on (the default) an episode's end opens the next.
+ *
+ * REMEMBERED (/config/video.conf): the volume and mute; where the last
+ * files were stopped ([resume], resume.c's keys: a film moved or renamed
+ * goes on); the recent files ([recent], for File > Recent and the start
+ * page); the settings dialog's choices ([player], [subtitles], [video]).
+ * Nothing of the person's goes anywhere else: the player has no network,
+ * no account and no cloud.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <math.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "video.h"
+#include "ui.h"
+#include "kovalen.h"
+#include "settings.h"
+#include "gfx/system.h"
+#include "wm/wm.h"
+
+#define TICK_MS           40        /* while a film plays                      */
+#define TICK_IDLE_MS      250       /* paused, or nothing open: messages expire */
+#define CONTROLS_MS       2500      /* the controls hide after this while playing */
+#define OSD_MS            2500
+#define FLASH_MS          500
+#define DRAG_SEEK_MS      120       /* dragging the bar seeks this often         */
+#define RESUME_MAX        8
+#define RESUME_MIN_S      10.0
+#define DELAY_STEP        0.05      /* audio delay steps: 50 ms                  */
+#define DELAY_MAX         2.0
+#define SUBS_DELAY_STEP   0.1
+#define SUBS_DELAY_MAX    30.0
+#define PREVIOUS_RESTARTS 3.0       /* Previous past this far in: from the start */
+#define SRT_MAX           (8u << 20)
+#define WINDOW_TEST_MS    120000    /* the window test gives up after this */
+/* Kovalen's screen probe (its docs/APPS-SDK.md section 3): under its app
+ * test runner this folder exists; the player writes there which pixel of
+ * the picture it drew where, and the runner, which sees the screen,
+ * answers whether the screen shows it. */
+#define PROBE_DIR    "/tmp/selftest-screen"
+#define PROBE_FILE   PROBE_DIR "/probe"
+#define ANSWER_FILE  PROBE_DIR "/answer"
+
+struct ui_state ui_s = { .menu_open = MENU_NONE };
+
+/* A task's data (kui_task_start): the worker's alone until its message. */
+struct folder_job { char folder[VIDEO_PATH_MAX]; struct playlist list; };
+struct srt_job { char path[VIDEO_PATH_MAX]; char *data; size_t size; };
+
+static struct {
+    struct settings  *prefs;
+    bool              test;
+    bool              loaded;
+    struct engine     engine;
+    char              path[VIDEO_PATH_MAX];
+    char              key[RESUME_KEY_MAX];
+    char              error[400];
+    struct picture    cur;
+    bool              paused, ended, stepped;
+    char              stopped[200];
+    unsigned          volume;
+    bool              muted;
+    int               speed_tenths;
+    double            ab_a, ab_b;               /* < 0: not set */
+    bool              repeat;
+    double            audio_delay, subs_delay;
+    enum fit          fit;
+    enum aspect       aspect;
+    int               rotation;                 /* the person's, on top of the file's */
+    struct bitmap_sub bitmap;
+    uint64_t          bitmap_id;
+    long              shown_second;
+    /* the folder */
+    struct playlist   playlist;
+    long              playlist_at;
+    struct folder_job reading;
+    int               reading_task;                 /* the task's id, or 0 */
+    uint64_t          last_frame_ms;                /* the last refresh message */
+    uint32_t          tick_ms;                      /* the tick timer's period */
+    /* a chosen .srt, read by a task */
+    struct srt_job    srt;
+    int               srt_task;
+    /* remembered */
+    struct recent     recent[RECENT_MAX];
+    size_t            recent_count;
+    bool              resume_on, auto_next, wheel_seeks, subs_box;
+    int               seek_step, subs_size;
+    char              scaler[16];
+    volatile sig_atomic_t stop_soon;            /* SIGTERM */
+    /* video --selftest window */
+    struct {
+        int      stage;                         /* 0 playing, 1 paused, 2 probed, 3 asked */
+        long     presented;                     /* pictures picked, each once        */
+        bool     out_of_order;
+        double   last_pts;
+        int      probe;                         /* 0 waiting, 1 on screen, -1 not, 2 no runner */
+        uint64_t deadline;
+    } wt;
+} p = { .ab_a = -1, .ab_b = -1, .playlist_at = -1 };
+
+/* ---------------------------------------------------------------- small */
+
+void format_time(double seconds, bool hours, char *out, size_t size)
+{
+    unsigned s = !(seconds > 0) ? 0 : seconds >= 359999 ? 359999 : (unsigned)seconds;
+    if (hours || s >= 3600)
+        snprintf(out, size, "%u:%02u:%02u", s / 3600, s / 60 % 60, s % 60);
+    else
+        snprintf(out, size, "%u:%02u", s / 60, s % 60);
+}
+
+const char *base_name(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+static uint64_t now_ms(void)
+{
+    return uptime_ms();
+}
+
+static void osd(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void osd(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    vsnprintf(ui_s.osd, sizeof ui_s.osd, format, args);
+    va_end(args);
+    ui_s.osd_until = now_ms() + OSD_MS;
+    picture_changed();
+}
+
+static void tick_rate(void);
+
+static void shown_again(void)
+{
+    ui_s.motion_ms = now_ms();          /* a key or a command shows the controls */
+}
+
+static double clampd(double v, double lo, double hi)
+{
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+/* ------------------------------------------------------------ the reads */
+
+bool player_loaded(void) { return p.loaded; }
+bool player_playing(void) { return p.loaded && !p.paused && !p.ended; }
+const char *player_path(void) { return p.path; }
+const char *player_error(void) { return p.error; }
+unsigned player_volume(void) { return p.volume; }
+bool player_muted(void) { return p.muted; }
+int player_speed_tenths(void) { return p.speed_tenths; }
+struct engine *player_engine(void) { return p.loaded ? &p.engine : NULL; }
+const struct playlist *player_playlist(void) { return &p.playlist; }
+long player_playlist_at(void) { return p.playlist_at; }
+double player_ab_a(void) { return p.ab_a; }
+double player_audio_delay(void) { return p.audio_delay; }
+double player_subs_delay(void) { return p.subs_delay; }
+enum fit player_fit(void) { return p.fit; }
+enum aspect player_aspect(void) { return p.aspect; }
+int player_subs_size(void) { return p.subs_size; }
+bool player_subs_box(void) { return p.subs_box; }
+bool player_resume_on(void) { return p.resume_on; }
+bool player_auto_next(void) { return p.auto_next; }
+bool player_wheel_seeks(void) { return p.wheel_seeks; }
+int player_seek_step(void) { return p.seek_step; }
+const char *player_scaler(void) { return p.scaler; }
+const char *player_stopped(void) { return p.stopped; }
+bool player_ended(void) { return p.ended; }
+
+bool player_ab(double *a, double *b)
+{
+    if (a != NULL)
+        *a = p.ab_a;
+    if (b != NULL)
+        *b = p.ab_b;
+    return p.ab_a >= 0 && p.ab_b > p.ab_a;
+}
+
+int player_rotation(void)
+{
+    int file = p.loaded ? p.engine.rotation : 0;
+    return ((file + p.rotation) % 360 + 360) % 360;
+}
+
+double player_position(void)
+{
+    if (!p.loaded)
+        return 0;
+    if (ui_s.seeking)
+        return ui_s.seek_tenths / 10.0;
+    if (p.stepped && p.cur.frame != NULL)
+        return clampd(p.cur.pts - p.engine.start, 0, p.engine.duration > 0 ? p.engine.duration
+                                                                           : 1e9);
+    return engine_position(&p.engine);
+}
+
+double player_duration(void)
+{
+    return p.loaded ? p.engine.duration : 0;
+}
+
+const struct picture *player_picture(void)
+{
+    return p.loaded && p.cur.frame != NULL ? &p.cur : NULL;
+}
+
+size_t player_recent(const struct recent **out)
+{
+    *out = p.recent;
+    return p.recent_count;
+}
+
+double player_clock(void)
+{
+    if (!p.loaded)
+        return 0;
+    if (p.stepped && p.cur.frame != NULL)
+        return p.cur.pts;
+    return engine_clock(&p.engine, uptime_ns());
+}
+
+size_t player_subtitle_text(char *out, size_t size)
+{
+    if (!p.loaded)
+        return 0;
+    return engine_subtitle(&p.engine, player_clock() - p.subs_delay, out, size);
+}
+
+const struct bitmap_sub *player_bitmap_subtitle(void)
+{
+    if (!p.loaded)
+        return NULL;
+    p.bitmap_id = engine_bitmap_subtitle(&p.engine, player_clock() - p.subs_delay, p.bitmap_id,
+                                         &p.bitmap);
+    return p.bitmap_id != 0 ? &p.bitmap : NULL;
+}
+
+/* ------------------------------------------------------------- settings */
+
+/* The settings a self-test starts from, whatever the person chose. */
+static void test_settings(void)
+{
+    p.volume = 0;
+    p.muted = true;
+    p.resume_on = p.auto_next = true;
+    p.wheel_seeks = p.subs_box = false;
+    p.seek_step = 5;
+    p.subs_size = 100;
+    snprintf(p.scaler, sizeof p.scaler, "bilinear");
+    p.recent_count = 0;
+}
+
+static void load_settings(void)
+{
+    struct settings *s = p.prefs;
+    p.volume = (unsigned)settings_get_int_in(s, "player", "volume", 100, 0, 100);
+    p.muted = settings_get_bool(s, "player", "muted", false);
+    p.resume_on = settings_get_bool(s, "player", "resume", true);
+    p.auto_next = settings_get_bool(s, "player", "auto_next", true);
+    p.wheel_seeks = settings_get_bool(s, "player", "wheel_seeks", false);
+    p.seek_step = (int)settings_get_int_in(s, "player", "seek_step", 5, 1, 60);
+    p.subs_size = (int)settings_get_int_in(s, "subtitles", "size", 100, 75, 200);
+    p.subs_box = settings_get_bool(s, "subtitles", "box", false);
+    const char *scaler = settings_get_string(s, "video", "scaler", "bilinear");
+    snprintf(p.scaler, sizeof p.scaler, "%s", scaler_flags_for(scaler) > 0 ? scaler : "bilinear");
+    /* recent files: three lists of the same length (a broken file: the
+     * shortest decides; nonsense numbers read as 0) */
+    const char *files[RECENT_MAX], *pos[RECENT_MAX], *len[RECENT_MAX];
+    size_t n = settings_get_list(s, "recent", "files", files, RECENT_MAX);
+    size_t m = settings_get_list(s, "recent", "positions", pos, RECENT_MAX);
+    size_t k = settings_get_list(s, "recent", "durations", len, RECENT_MAX);
+    p.recent_count = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (files[i][0] != '/' || strlen(files[i]) >= VIDEO_PATH_MAX)
+            continue;
+        struct recent *r = &p.recent[p.recent_count++];
+        snprintf(r->path, sizeof r->path, "%s", files[i]);
+        r->position = i < m ? clampd(atof(pos[i]), 0, 1e7) : 0;
+        r->duration = i < k ? clampd(atof(len[i]), 0, 1e7) : 0;
+        if (!isfinite(r->position))
+            r->position = 0;
+        if (!isfinite(r->duration))
+            r->duration = 0;
+    }
+}
+
+static void save_recent(void)
+{
+    if (p.prefs == NULL || p.test)
+        return;
+    const char *files[RECENT_MAX], *pos[RECENT_MAX], *len[RECENT_MAX];
+    static char pos_text[RECENT_MAX][24], len_text[RECENT_MAX][24];
+    for (size_t i = 0; i < p.recent_count; i++) {
+        files[i] = p.recent[i].path;
+        snprintf(pos_text[i], sizeof pos_text[i], "%.1f", p.recent[i].position);
+        snprintf(len_text[i], sizeof len_text[i], "%.1f", p.recent[i].duration);
+        pos[i] = pos_text[i];
+        len[i] = len_text[i];
+    }
+    settings_set_list(p.prefs, "recent", "files", files, p.recent_count);
+    settings_set_list(p.prefs, "recent", "positions", pos, p.recent_count);
+    settings_set_list(p.prefs, "recent", "durations", len, p.recent_count);
+}
+
+/* The open file to the top of the recent list, with where it is now. */
+static void touch_recent(void)
+{
+    if (!p.loaded)
+        return;                         /* (a test's list stays in memory: save_recent) */
+    struct recent r = { .position = engine_position(&p.engine), .duration = p.engine.duration };
+    snprintf(r.path, sizeof r.path, "%s", p.path);
+    size_t at = p.recent_count;
+    for (size_t i = 0; i < p.recent_count; i++)
+        if (strcmp(p.recent[i].path, p.path) == 0)
+            at = i;
+    if (at == p.recent_count && p.recent_count == RECENT_MAX)
+        at = RECENT_MAX - 1;            /* the oldest goes */
+    else if (at == p.recent_count)
+        p.recent_count++;
+    memmove(&p.recent[1], &p.recent[0], at * sizeof p.recent[0]);
+    p.recent[0] = r;
+    save_recent();
+}
+
+static double resume_position(const char *path, const char *key)
+{
+    const char *files[RESUME_MAX], *positions[RESUME_MAX];
+    size_t n = settings_get_list(p.prefs, "resume", "files", files, RESUME_MAX);
+    size_t m = settings_get_list(p.prefs, "resume", "positions", positions, RESUME_MAX);
+    long i = resume_find(files, n < m ? n : m, key, path);
+    double at = i < 0 ? 0 : atof(positions[i]);
+    return isfinite(at) && at > 0 ? at : 0;
+}
+
+/* Remember where the open file is (or forget it near either end). */
+static void remember_position(void)
+{
+    if (!p.loaded || p.prefs == NULL || p.test)
+        return;
+    double at = engine_position(&p.engine), length = p.engine.duration;
+    bool keep = p.resume_on && (!p.ended || p.stopped[0]) && at >= RESUME_MIN_S &&
+                (length <= 0 || at < length - RESUME_MIN_S);
+    const char *files[RESUME_MAX], *positions[RESUME_MAX];
+    size_t n = settings_get_list(p.prefs, "resume", "files", files, RESUME_MAX);
+    size_t m = settings_get_list(p.prefs, "resume", "positions", positions, RESUME_MAX);
+    if (m < n)
+        n = m;
+    static char keep_files[RESUME_MAX][VIDEO_PATH_MAX], keep_pos[RESUME_MAX][24];
+    const char *new_files[RESUME_MAX], *new_pos[RESUME_MAX];
+    size_t count = 0;
+    const char *me = p.key[0] ? p.key : p.path;
+    if (keep) {
+        snprintf(keep_files[0], sizeof keep_files[0], "%s", me);
+        snprintf(keep_pos[0], sizeof keep_pos[0], "%.1f", at);
+        new_files[0] = keep_files[0];
+        new_pos[0] = keep_pos[0];
+        count = 1;
+    }
+    for (size_t i = 0; i < n && count < RESUME_MAX; i++) {
+        if (resume_find(&files[i], 1, p.key, p.path) == 0)
+            continue;                   /* itself: replaced above, or dropped */
+        snprintf(keep_files[count], sizeof keep_files[count], "%s", files[i]);
+        snprintf(keep_pos[count], sizeof keep_pos[count], "%s", positions[i]);
+        new_files[count] = keep_files[count];
+        new_pos[count] = keep_pos[count];
+        count++;
+    }
+    settings_set_list(p.prefs, "resume", "files", new_files, count);
+    settings_set_list(p.prefs, "resume", "positions", new_pos, count);
+    touch_recent();
+    if (p.recent_count > 0 && strcmp(p.recent[0].path, p.path) == 0 && !keep) {
+        p.recent[0].position = 0;       /* watched to the end: from the start next time */
+        save_recent();
+    }
+}
+
+static void save_settings(void)
+{
+    if (p.prefs == NULL || p.test)
+        return;
+    if (settings_get_int(p.prefs, "player", "volume", 100) != p.volume)
+        settings_set_int(p.prefs, "player", "volume", p.volume);
+    if (settings_get_bool(p.prefs, "player", "muted", false) != p.muted)
+        settings_set_bool(p.prefs, "player", "muted", p.muted);
+    if (settings_dirty(p.prefs))
+        settings_save(p.prefs);
+}
+
+/* ----------------------------------------------------------- the window */
+
+/* The window's size for the next start (not a full screen's). */
+static void remember_window(void)
+{
+    if (p.test || p.prefs == NULL || ui_s.full_screen)
+        return;
+    int32_t w = 0, h = 0;
+    kui_frame_points(kui_app_ui(ui_s.kui), &w, &h);
+    if (w < 480 || h < 320 || w > 4096 || h > 4096)
+        return;
+    if (settings_get_int(p.prefs, "window", "width", 0) != w)
+        settings_set_int(p.prefs, "window", "width", w);
+    if (settings_get_int(p.prefs, "window", "height", 0) != h)
+        settings_set_int(p.prefs, "window", "height", h);
+}
+
+static void set_title(void)
+{
+    char title[KUI_TITLE_MAX];
+    if (p.loaded || p.error[0]) {
+        /* the name cut on a whole character to leave room for ours */
+        const char *name = base_name(p.path);
+        size_t n = strlen(name), room = sizeof title - sizeof " - Video Player";
+        if (n > room) {
+            n = room;
+            while (n > 0 && ((unsigned char)name[n] & 0xC0) == 0x80)
+                n--;
+        }
+        snprintf(title, sizeof title, "%.*s - Video Player", (int)n, name);
+    } else {
+        snprintf(title, sizeof title, "Video Player");
+    }
+    (void)kui_set_title(ui_s.kui, title);   /* a bad name (refused): the old title stays */
+}
+
+static void frames_on(bool on)
+{
+    (void)kui_frames(ui_s.kui, on ? MSG_FRAME : 0);
+}
+
+/* ------------------------------------------------------------ the file */
+
+static void read_folder(const char *path);
+static void seek_pending_now(void);
+static void remember_window(void);
+
+static void close_file(void)
+{
+    if (!p.loaded)
+        return;
+    remember_position();
+    save_settings();
+    bitmap_sub_free(&p.bitmap);
+    p.bitmap_id = 0;
+    picture_release(&p.cur);
+    picture_forget();
+    engine_close(&p.engine);
+    p.loaded = false;
+    p.stepped = false;
+    p.ab_a = p.ab_b = -1;
+    frames_on(false);
+}
+
+static void open_file(const char *path)
+{
+    close_file();
+    snprintf(p.path, sizeof p.path, "%s", path);
+    p.error[0] = '\0';
+    p.ended = p.paused = p.stepped = false;
+    p.stopped[0] = '\0';
+    p.key[0] = '\0';
+    p.rotation = 0;
+    p.audio_delay = p.subs_delay = 0;
+    struct engine_options opt = { .volume = p.volume, .muted = p.muted || p.test,
+                                  .speed = p.speed_tenths / 10.0,
+                                  .bitexact = ui_s.headless };  /* the same picture each test */
+    if (p.test)
+        opt.volume = 0;
+    char why[256];
+    if (engine_open(&p.engine, path, &opt, false, why, sizeof why) < 0) {
+        snprintf(p.error, sizeof p.error, "%s can't be played. %s", base_name(path), why);
+    } else {
+        p.loaded = true;
+        struct engine *e = &p.engine;
+        if (e->video_missing)
+            osd("The video (%s) can't be decoded here: only the sound plays.", e->video_codec);
+        else if (e->audio_index < 0 && e->audio_codec[0])
+            osd("The sound (%s) can't be decoded here: only the picture plays.", e->audio_codec);
+        else if (e->sub_choice == SUB_EXTERNAL)
+            osd("Subtitles: %s%s", base_name(path), e->external_latin1 ? " (.srt, Latin-1)"
+                                                                       : " (.srt)");
+        if (p.test || !resume_key(path, p.key, sizeof p.key))
+            p.key[0] = '\0';
+        double at = p.test || !p.resume_on ? 0 : resume_position(path, p.key);
+        if (at >= RESUME_MIN_S && (e->duration <= 0 || at < e->duration - RESUME_MIN_S)) {
+            engine_seek(e, at);
+            char t[24];
+            format_time(at, false, t, sizeof t);
+            osd("Going on from %s (Home: from the start)", t);
+        }
+        frames_on(true);
+        touch_recent();
+        read_folder(path);
+    }
+    ui_s.motion_ms = now_ms();
+    p.shown_second = -1;
+    picture_changed();
+    set_title();
+    tick_rate();
+}
+
+/* The folder's videos (a task: playlist.c). The open file's place is
+ * found when it comes back. */
+static int64_t folder_work(void *data, const kui_task *task)
+{
+    (void)task;
+    struct folder_job *job = data;      /* the task's own until its message */
+    return playlist_read(job->folder, &job->list);
+}
+
+static void read_folder(const char *path)
+{
+    char folder[VIDEO_PATH_MAX];
+    snprintf(folder, sizeof folder, "%s", path);
+    char *slash = strrchr(folder, '/');
+    if (slash == NULL)
+        return;
+    if (slash == folder)
+        slash[1] = '\0';
+    else
+        *slash = '\0';
+    if (strcmp(folder, p.playlist.folder) == 0 && p.playlist.count > 0) {
+        p.playlist_at = playlist_find(&p.playlist, base_name(path));
+        return;                         /* the same folder: no need to read it again */
+    }
+    p.playlist_at = -1;
+    if (p.reading_task > 0)
+        return;                         /* one at a time: the answer reads the newest */
+    snprintf(p.reading.folder, sizeof p.reading.folder, "%s", folder);
+    int id = kui_task_start(ui_s.kui, MSG_PLAYLIST_READ, folder_work, &p.reading);
+    p.reading_task = id > 0 ? id : 0;
+}
+
+static void folder_read(const struct kui_msg *m)
+{
+    p.reading_task = 0;
+    if (m->value >= 0) {
+        playlist_free(&p.playlist);
+        p.playlist = p.reading.list;    /* it moves over: names and all */
+        memset(&p.reading.list, 0, sizeof p.reading.list);
+    } else {
+        playlist_free(&p.reading.list);
+    }
+    /* the file open now may be in another folder (opened meanwhile) */
+    if (p.loaded) {
+        char folder[VIDEO_PATH_MAX];
+        snprintf(folder, sizeof folder, "%s", p.path);
+        char *slash = strrchr(folder, '/');
+        if (slash != NULL)
+            *(slash == folder ? slash + 1 : slash) = '\0';
+        if (strcmp(folder, p.playlist.folder) != 0) {
+            read_folder(p.path);
+            return;
+        }
+        p.playlist_at = playlist_find(&p.playlist, base_name(p.path));
+    }
+}
+
+static void open_in_folder(long index)
+{
+    if (index < 0 || (size_t)index >= p.playlist.count)
+        return;
+    char path[VIDEO_PATH_MAX];
+    const char *folder = p.playlist.folder;
+    bool root = strcmp(folder, "/") == 0;
+    if ((size_t)snprintf(path, sizeof path, "%s%s%s", folder, root ? "" : "/",
+                         p.playlist.names[index]) >= sizeof path) {
+        osd("That video's path is too long to open.");
+        return;
+    }
+    open_file(path);
+}
+
+/* -------------------------------------------------------- playing it */
+
+static void flash(bool paused)
+{
+    ui_s.flash_paused = paused;
+    ui_s.flash_until = now_ms() + FLASH_MS;
+    picture_changed();
+}
+
+/* After frame steps the sound is where the steps began: put it where the
+ * picture is before playing on. */
+static void unstep(void)
+{
+    if (!p.stepped)
+        return;
+    p.stepped = false;
+    if (p.cur.frame != NULL)
+        engine_seek(&p.engine, clampd(p.cur.pts - p.engine.start, 0, 1e9));
+}
+
+static void set_paused(bool paused)
+{
+    if (!p.loaded)
+        return;
+    if (!paused) {
+        unstep();
+        if (p.ended) {
+            p.ended = false;
+            p.stopped[0] = '\0';
+            engine_seek(&p.engine, 0);
+        }
+    }
+    p.paused = paused;
+    engine_pause(&p.engine, paused);
+    frames_on(!paused);
+    flash(paused);
+    tick_rate();
+}
+
+static void seek_to(double to, bool say)
+{
+    if (!p.loaded)
+        return;
+    double length = p.engine.duration;
+    if (length > 0 && to > length - 0.5)
+        to = length - 0.5;
+    if (to < 0)
+        to = 0;
+    p.stepped = false;
+    p.ended = false;
+    p.stopped[0] = '\0';
+    engine_seek(&p.engine, to);
+    if (!p.paused)
+        frames_on(true);
+    if (say) {
+        char t[24];
+        format_time(to, length >= 3600, t, sizeof t);
+        osd("%s", t);
+    }
+    picture_changed();
+}
+
+static void seek_by(double delta)
+{
+    if (!p.loaded)
+        return;
+    seek_to(player_position() + delta, false);
+    char t[24];
+    format_time(player_position() + 0.0, p.engine.duration >= 3600, t, sizeof t);
+    char d[16];
+    snprintf(d, sizeof d, "%+d s", (int)lrint(delta));
+    osd("%s  (%s)", t, d);
+}
+
+static void set_volume(int volume, bool muted)
+{
+    p.volume = (unsigned)(volume < 0 ? 0 : volume > 100 ? 100 : volume);
+    p.muted = muted;
+    if (p.loaded && !p.test)
+        engine_volume(&p.engine, p.volume, p.muted);
+    osd(p.muted ? "Muted" : "Volume %u %%", p.volume);
+}
+
+static void set_speed(int tenths)
+{
+    if (tenths < SPEED_TENTHS_MIN || tenths > SPEED_TENTHS_MAX) {
+        osd("Speed %d.%dx (the %s)", p.speed_tenths / 10, p.speed_tenths % 10,
+            tenths < p.speed_tenths ? "slowest" : "fastest");
+        return;
+    }
+    p.speed_tenths = tenths;
+    if (p.loaded)
+        engine_speed(&p.engine, tenths / 10.0);
+    osd(tenths == 10 ? "Speed %d.%dx (normal)" : "Speed %d.%dx", tenths / 10, tenths % 10);
+}
+
+/* One picture on (from the queue: exact and quick) or back (a seek to the
+ * picture before, which the decoder reaches from the key frame). */
+/* A step of one picture: exact, and allowed up to the last picture
+ * (seek_to keeps ordinary seeks half a second before the end). */
+static void step_seek(double to)
+{
+    double length = p.engine.duration;
+    if (to < 0)
+        to = 0;
+    if (length > 0 && to >= length) {
+        osd("The last picture");
+        return;
+    }
+    p.stepped = false;
+    p.ended = false;
+    p.stopped[0] = '\0';
+    engine_seek(&p.engine, to);
+    picture_changed();
+}
+
+static void frame_step(bool forward)
+{
+    if (!p.loaded || p.engine.video_index < 0)
+        return;
+    if (!p.paused)
+        set_paused(true);
+    if (forward) {
+        struct picture next = { 0 };
+        if (engine_take(&p.engine, &next)) {
+            picture_release(&p.cur);
+            p.cur = next;
+            p.stepped = true;
+            picture_changed();
+        } else if (p.cur.frame != NULL) {
+            /* none decoded yet (the queue was used up): to the next one
+             * by a seek, which the decoder reaches exactly */
+            step_seek(p.cur.pts - p.engine.start + p.engine.frame_duration * 1.5);
+        }
+    } else {
+        double at = (p.cur.frame != NULL ? p.cur.pts - p.engine.start : player_position()) -
+                    p.engine.frame_duration;
+        step_seek(at);
+    }
+}
+
+static void chapter_step(int by)
+{
+    if (!p.loaded || p.engine.chapter_count == 0) {
+        osd("This file has no chapters.");
+        return;
+    }
+    double at = player_position();
+    int now = engine_chapter_at(&p.engine, at);
+    int to = now + by;
+    /* Back within the first seconds of a chapter: the one before; later:
+     * its own start. */
+    if (by < 0 && now >= 0 && at - p.engine.chapters[now].start > PREVIOUS_RESTARTS)
+        to = now;
+    if (to < 0)
+        to = 0;
+    if (to >= p.engine.chapter_count) {
+        osd("That was the last chapter.");
+        return;
+    }
+    seek_to(p.engine.chapters[to].start, false);
+    osd("%s", p.engine.chapters[to].title);
+}
+
+static void video_step(int by)
+{
+    if (!p.loaded && p.playlist.count == 0)
+        return;
+    if (by < 0 && p.loaded && player_position() > PREVIOUS_RESTARTS) {
+        seek_to(0, false);              /* Previous: first back to this one's start */
+        return;
+    }
+    long to = p.playlist_at + by;
+    if (p.playlist_at < 0 || to < 0 || (size_t)to >= p.playlist.count) {
+        osd(by > 0 ? "This is the folder's last video." : "This is the folder's first video.");
+        return;
+    }
+    open_in_folder(to);
+}
+
+/* A-B repeat: the first press sets A, the second B (the part between
+ * repeats), the third clears it. */
+static void ab_repeat(void)
+{
+    if (!p.loaded)
+        return;
+    double at = player_position();
+    if (p.ab_a < 0) {
+        p.ab_a = at;
+        osd("Repeat from here: press L again where it should end.");
+    } else if (p.ab_b < 0 && at > p.ab_a + 0.2) {
+        p.ab_b = at;
+        seek_to(p.ab_a, false);
+        osd("Repeating this part (L again: stop).");
+    } else {
+        p.ab_a = p.ab_b = -1;
+        osd("A-B repeat off");
+    }
+}
+
+static void set_delay(double *delay, double to, double max, const char *what)
+{
+    *delay = clampd(round(to * 1000) / 1000, -max, max);
+    if (fabs(*delay) < 1e-6)
+        osd("%s: in step", what);
+    else
+        osd("%s: %+d ms", what, (int)lrint(*delay * 1000));
+    picture_changed();
+}
+
+static void subs_choose(int choice)
+{
+    if (!p.loaded)
+        return;
+    engine_choose_subtitle(&p.engine, choice);
+    osd("Subtitles: %s", engine_sub_label(&p.engine));
+    picture_changed();
+}
+
+/* ----------------------------------------------------- snapshot (file) */
+
+static int home_folder(char *out, size_t size)
+{
+    struct account_entry me;
+    if (identity(&me) < 0)
+        return -ENOENT;
+    if ((size_t)snprintf(out, size, "/home/%s", me.name) >= size)
+        return -ENAMETOOLONG;
+    struct file_info info;
+    if (file_stat(out, &info) < 0 || info.type != FILE_TYPE_DIR)
+        return -ENOENT;
+    return 0;
+}
+
+/* The picture shown now, at the film's own size (its pixels' shape kept,
+ * turned as shown), as a new BMP in ~/Pictures/Screenshots - never over a
+ * file that is there. */
+static void snapshot(void)
+{
+    if (!p.loaded || p.cur.frame == NULL) {
+        osd("There is no picture to save.");
+        return;
+    }
+    char home[256], folder[VIDEO_PATH_MAX];
+    if (home_folder(home, sizeof home) < 0) {
+        osd("There is no home folder to save the picture in.");
+        return;
+    }
+    snprintf(folder, sizeof folder, "%s/Pictures", home);
+    int err = dir_create(folder);
+    if (err == 0 || err == -EEXIST) {
+        strlcat(folder, "/Screenshots", sizeof folder);
+        err = dir_create(folder);
+    }
+    if (err < 0 && err != -EEXIST) {
+        osd("The Pictures folder can't be made: %s", error_name(-err));
+        return;
+    }
+    /* the name: the film's, where in it, a number if that is taken */
+    char name[96], at[24];
+    format_time(player_position(), true, at, sizeof at);
+    for (char *c = at; *c; c++)
+        if (*c == ':')
+            *c = '.';
+    const char *film = base_name(p.path);
+    const char *dot = strrchr(film, '.');
+    int stem = dot != NULL && dot > film ? (int)(dot - film) : (int)strlen(film);
+    if (stem > 60)
+        stem = 60;
+    while (stem > 0 && ((unsigned char)film[stem] & 0xC0) == 0x80)
+        stem--;
+    char path[VIDEO_PATH_MAX];
+    struct file_info info;
+    for (int n = 1; n < 100; n++) {
+        if (n == 1)
+            snprintf(name, sizeof name, "%.*s %s.bmp", stem, film, at);
+        else
+            snprintf(name, sizeof name, "%.*s %s (%d).bmp", stem, film, at, n);
+        if ((size_t)snprintf(path, sizeof path, "%s/%s", folder, name) >= sizeof path) {
+            osd("The picture's name is too long.");
+            return;
+        }
+        if (file_stat(path, &info) < 0)
+            break;
+        path[0] = '\0';
+    }
+    if (!path[0]) {
+        osd("Too many pictures of this moment already.");
+        return;
+    }
+    /* the film's own size, its shape kept */
+    const AVFrame *f = p.cur.frame;
+    AVRational sar = f->sample_aspect_ratio.num > 0 ? f->sample_aspect_ratio : p.engine.sar;
+    int32_t w = f->width, h = f->height;
+    if (sar.num > 0 && sar.den > 0 && sar.num != sar.den)
+        w = (int32_t)lrint(w * av_q2d(sar));
+    if (w < 1 || h < 1 || w > 16384 || h > 16384) {
+        osd("This picture can't be saved (its size).");
+        return;
+    }
+    int rotation = player_rotation();
+    bool side = rotation == 90 || rotation == 270;
+    struct gfx_surface flat = { 0 }, out = { 0 };
+    struct scaler sc = { .flags = SWS_BICUBIC };
+    err = gfx_surface_alloc(&flat, w, h);
+    if (err == 0 && scale_into(&sc, f, flat.pixels, flat.stride, w, h) < 0)
+        err = -EIO;
+    if (err == 0 && rotation != 0) {
+        err = gfx_surface_alloc(&out, side ? h : w, side ? w : h);
+        if (err == 0)
+            for (int32_t y = 0; y < h; y++)
+                for (int32_t x = 0; x < w; x++) {
+                    int32_t dx = rotation == 90 ? h - 1 - y : rotation == 270 ? y : w - 1 - x;
+                    int32_t dy = rotation == 90 ? x : rotation == 270 ? w - 1 - x : h - 1 - y;
+                    out.pixels[(size_t)dy * out.stride + dx] = flat.pixels[(size_t)y * flat.stride + x];
+                }
+    }
+    const struct gfx_surface *save = rotation != 0 ? &out : &flat;
+    if (err == 0)
+        err = gfx_image_save(path, save, gfx_surface_rect(save), false);
+    scaler_free(&sc);
+    if (flat.pixels != NULL)
+        gfx_surface_free(&flat);
+    if (out.pixels != NULL)
+        gfx_surface_free(&out);
+    if (err < 0)
+        osd("The picture can't be saved: %s", error_name(-err));
+    else
+        osd("Saved: Pictures/Screenshots/%s", name);
+}
+
+/* ------------------------------------------------------------- choosing */
+
+static uint32_t choose_next = 1;
+
+const char *chooser_types(void)
+{
+    return "mkv mp4 m4v mov avi webm ts m2ts mts mpg mpeg ogv flv";
+}
+
+void chooser_start(const char *path, char *out, size_t size)
+{
+    if (size == 0)
+        return;
+    out[0] = '\0';
+    const char *slash = path != NULL && path[0] == '/' ? strrchr(path, '/') : NULL;
+    if (slash == NULL)
+        return;
+    size_t n = slash == path ? 1 : (size_t)(slash - path);
+    if (n >= size)
+        return;
+    memcpy(out, path, n);
+    out[n] = '\0';
+}
+
+static void choose(int what)
+{
+    if (ui_s.choose_request != 0)
+        return;                         /* it is up already */
+    char folder[VIDEO_PATH_MAX];
+    chooser_start(p.path, folder, sizeof folder);
+    int r = kui_choose(ui_s.kui, MSG_CHOSEN, WM_CHOOSE_OPEN, folder[0] ? folder : NULL, NULL,
+                       what == CMD_OPEN ? chooser_types() : "srt");
+    (void)choose_next;
+    if (r == -ENOSYS || (r == -EINVAL && ui_s.headless)) {
+        /* no desktop (the player has the screen; a self-test's window):
+         * the path is typed */
+        if (what == CMD_OPEN) {
+            snprintf(ui_s.typed_path, sizeof ui_s.typed_path, "%s/", folder[0] ? folder : "/disk");
+            ui_s.typed_problem[0] = '\0';
+            ui_s.dialog = DIALOG_TYPED_OPEN;
+        } else {
+            osd("Without the desktop, put the .srt beside the video with the same name.");
+        }
+        return;
+    }
+    if (r < 0) {
+        osd("The file chooser can't be shown: %s", error_name(-r));
+        return;
+    }
+    ui_s.choose_request = r;
+    ui_s.choose_what = what;
+}
+
+/* The chosen .srt read whole (at most SRT_MAX; it is hostile input, and
+ * subs.c parses it within its bounds). The task's data only. */
+static int64_t srt_work(void *data, const kui_task *task)
+{
+    (void)task;
+    struct srt_job *job = data;
+    uint8_t *bytes = NULL;
+    size_t size = 0;
+    int e = gfx_file_read_all(job->path, SRT_MAX, &bytes, &size);
+    if (e < 0)
+        return e;
+    job->data = malloc(size);
+    if (job->data != NULL)
+        memcpy(job->data, bytes, size);
+    memory_unmap(bytes);
+    if (job->data == NULL)
+        return -ENOMEM;
+    job->size = size;
+    return 0;
+}
+
+static void chosen(const struct kui_msg *m)
+{
+    if (m->what != KUI_WHAT_CHOSEN || (int)m->last != ui_s.choose_request)
+        return;                         /* not ours */
+    int what = ui_s.choose_what;
+    ui_s.choose_request = 0;
+    if (m->value >= 0)
+        handle_close((int)m->value);    /* FFmpeg reads by the path */
+    if (m->value == -ECANCELED)
+        return;
+    if (m->value < 0) {
+        osd("The file chooser failed: %s", error_name((int)-m->value));
+        return;
+    }
+    if (m->text == NULL || m->text_len == 0 || m->text[0] != '/' || m->text_len >= VIDEO_PATH_MAX) {
+        osd("The chosen file's path is too long to open.");
+        return;
+    }
+    char path[VIDEO_PATH_MAX];
+    memcpy(path, m->text, m->text_len);
+    path[m->text_len] = '\0';
+    if (what == CMD_OPEN_SUBTITLES) {
+        if (!p.loaded || p.srt_task > 0)
+            return;
+        snprintf(p.srt.path, sizeof p.srt.path, "%s", path);
+        int id = kui_task_start(ui_s.kui, MSG_SUBS_READ, srt_work, &p.srt);
+        if (id < 0)
+            osd("The subtitles can't be read now: %s", error_name(-id));
+        else
+            p.srt_task = id;
+        return;
+    }
+    open_file(path);
+}
+
+static void subs_read(const struct kui_msg *m)
+{
+    p.srt_task = 0;
+    if (m->value < 0) {
+        osd("%s can't be read: %s", base_name(p.srt.path), error_name((int)-m->value));
+    } else if (p.loaded) {
+        bool latin1 = false;
+        long n = engine_load_srt(&p.engine, p.srt.data, p.srt.size, &latin1);
+        if (n < 0)
+            osd("%s has no subtitles in it.", base_name(p.srt.path));
+        else
+            osd("Subtitles: %s (%ld lines%s)", base_name(p.srt.path), n,
+                latin1 ? ", Latin-1" : "");
+    }
+    free(p.srt.data);
+    p.srt.data = NULL;
+    p.srt.size = 0;
+}
+
+static void typed_open(void)
+{
+    struct file_info info;
+    if (ui_s.typed_path[0] != '/') {
+        snprintf(ui_s.typed_problem, sizeof ui_s.typed_problem, "Type the whole path, starting with /.");
+    } else if (file_stat(ui_s.typed_path, &info) < 0 || info.type == FILE_TYPE_DIR) {
+        snprintf(ui_s.typed_problem, sizeof ui_s.typed_problem, "There is no file there.");
+    } else {
+        ui_s.dialog = DIALOG_NONE;
+        char path[VIDEO_PATH_MAX];
+        snprintf(path, sizeof path, "%s", ui_s.typed_path);
+        open_file(path);
+    }
+}
+
+/* "1:02:03", "62:03", "3723" or "90 s" (seconds): the time, or -1. */
+static double parse_time(const char *t)
+{
+    double parts[3] = { 0 };
+    int count = 0;
+    const char *c = t;
+    while (*c == ' ')
+        c++;
+    if (*c == '\0')
+        return -1;
+    while (*c) {
+        if (count == 3)
+            return -1;
+        char *end;
+        double v = strtod(c, &end);
+        if (end == c || !isfinite(v) || v < 0)
+            return -1;
+        parts[count++] = v;
+        c = end;
+        while (*c == ' ')
+            c++;
+        if (*c == ':')
+            c++;
+        else if (*c == 's' && c[1] == '\0')
+            c++;
+        else if (*c != '\0')
+            return -1;
+    }
+    double s = 0;
+    for (int i = 0; i < count; i++)
+        s = s * 60 + parts[i];
+    return s;
+}
+
+static void go_to(void)
+{
+    double t = parse_time(ui_s.goto_text);
+    if (t < 0) {
+        snprintf(ui_s.goto_problem, sizeof ui_s.goto_problem, "Type a time, as 1:05:30 or 12:00.");
+        return;
+    }
+    if (p.engine.duration > 0 && t > p.engine.duration) {
+        char d[24];
+        format_time(p.engine.duration, true, d, sizeof d);
+        snprintf(ui_s.goto_problem, sizeof ui_s.goto_problem, "The video is only %s long.", d);
+        return;
+    }
+    ui_s.dialog = DIALOG_NONE;
+    seek_to(t, true);
+}
+
+/* ------------------------------------------------------------- commands */
+
+bool command_person_only(enum command c)
+{
+    switch (c) {
+    /* the person's files, the window and the screen */
+    case CMD_OPEN: case CMD_OPEN_SUBTITLES: case CMD_CLOSE: case CMD_SNAPSHOT: case CMD_EXIT:
+    case CMD_FULL_SCREEN: case CMD_LEAVE_FULL_SCREEN:
+    /* the person's settings and history */
+    case CMD_SETTINGS: case CMD_CLEAR_HISTORY:
+        return true;
+    default:
+        /* opening a recent file is opening one of the person's files */
+        return (int)c >= CMD_RECENT_FIRST && (int)c < CMD_RECENT_FIRST + RECENT_MAX;
+    }
+}
+
+bool command_enabled(enum command c)
+{
+    struct engine *e = player_engine();
+    bool video = e != NULL && e->video_index >= 0;
+    switch (c) {
+    case CMD_OPEN: case CMD_SETTINGS: case CMD_SHORTCUTS: case CMD_ABOUT: case CMD_EXIT:
+    case CMD_PLAYLIST: case CMD_ALWAYS_CONTROLS: case CMD_FULL_SCREEN:
+    case CMD_LEAVE_FULL_SCREEN:
+        return true;
+    case CMD_CLEAR_HISTORY:
+        return p.recent_count > 0 || settings_get_list(p.prefs, "resume", "files", NULL, 0) > 0;
+    case CMD_PREVIOUS_VIDEO:
+        return p.loaded && (p.playlist_at > 0 || player_position() > PREVIOUS_RESTARTS);
+    case CMD_NEXT_VIDEO:
+        return p.playlist_at >= 0 && (size_t)(p.playlist_at + 1) < p.playlist.count;
+    case CMD_PREVIOUS_CHAPTER: case CMD_NEXT_CHAPTER:
+        return e != NULL && e->chapter_count > 0;
+    case CMD_FRAME_BACK: case CMD_FRAME_FORWARD: case CMD_SNAPSHOT: case CMD_FIT: case CMD_FILL:
+    case CMD_STRETCH: case CMD_ORIGINAL_SIZE: case CMD_ASPECT_AUTO: case CMD_ASPECT_16_9:
+    case CMD_ASPECT_4_3: case CMD_ASPECT_21_9: case CMD_ROTATE_LEFT: case CMD_ROTATE_RIGHT:
+        return video;
+    case CMD_NEXT_AUDIO: case CMD_AUDIO_EARLIER: case CMD_AUDIO_LATER:
+        return e != NULL && e->audio_count > 0;
+    case CMD_AUDIO_DELAY_RESET:
+        return e != NULL && p.audio_delay != 0;
+    case CMD_SUBS_DELAY_RESET:
+        return e != NULL && p.subs_delay != 0;
+    case CMD_SUBTITLES_EXTERNAL:
+        return e != NULL && e->external.count > 0;
+    case CMD_NEXT_SUBTITLES: case CMD_SUBTITLES_OFF:
+        return e != NULL && (e->sub_count > 0 || e->external.count > 0);
+    case CMD_VOLUME_UP: case CMD_VOLUME_DOWN: case CMD_MUTE:
+        return true;
+    default:
+        if ((int)c >= CMD_RECENT_FIRST && (int)c < CMD_RECENT_FIRST + RECENT_MAX)
+            return (size_t)((int)c - CMD_RECENT_FIRST) < p.recent_count;
+        if ((int)c >= CMD_SPEED_FIRST && (int)c <= CMD_SPEED_FIRST + SPEED_TENTHS_MAX)
+            return true;
+        if ((int)c >= CMD_AUDIO_FIRST && (int)c < CMD_AUDIO_FIRST + VIDEO_TRACKS_MAX)
+            return e != NULL && (int)c - CMD_AUDIO_FIRST < e->audio_count;
+        if ((int)c >= CMD_SUBS_FIRST && (int)c < CMD_SUBS_FIRST + VIDEO_TRACKS_MAX)
+            return e != NULL && (int)c - CMD_SUBS_FIRST < e->sub_count;
+        if ((int)c >= CMD_CHAPTER_FIRST && (int)c < CMD_CHAPTER_FIRST + VIDEO_CHAPTERS_MAX)
+            return e != NULL && (int)c - CMD_CHAPTER_FIRST < e->chapter_count;
+        return p.loaded;
+    }
+}
+
+bool command_checked(enum command c)
+{
+    struct engine *e = player_engine();
+    switch (c) {
+    case CMD_REPEAT:          return p.repeat;
+    case CMD_AB_REPEAT:       return p.ab_a >= 0;
+    case CMD_MUTE:            return p.muted;
+    case CMD_PLAYLIST:        return ui_s.playlist_shown;
+    case CMD_ALWAYS_CONTROLS: return ui_s.always_controls;
+    case CMD_FULL_SCREEN:     return ui_s.full_screen;
+    case CMD_FIT:             return p.fit == FIT_FIT;
+    case CMD_FILL:            return p.fit == FIT_FILL;
+    case CMD_STRETCH:         return p.fit == FIT_STRETCH;
+    case CMD_ORIGINAL_SIZE:   return p.fit == FIT_ORIGINAL;
+    case CMD_ASPECT_AUTO:     return p.aspect == ASPECT_AUTO;
+    case CMD_ASPECT_16_9:     return p.aspect == ASPECT_16_9;
+    case CMD_ASPECT_4_3:      return p.aspect == ASPECT_4_3;
+    case CMD_ASPECT_21_9:     return p.aspect == ASPECT_21_9;
+    case CMD_SUBTITLES_OFF:   return e != NULL && engine_sub_now(e) == SUB_OFF;
+    case CMD_SUBTITLES_EXTERNAL: return e != NULL && engine_sub_now(e) == SUB_EXTERNAL;
+    default:
+        if ((int)c >= CMD_SPEED_FIRST && (int)c <= CMD_SPEED_FIRST + SPEED_TENTHS_MAX)
+            return (int)c - CMD_SPEED_FIRST == p.speed_tenths;
+        if (e != NULL && (int)c >= CMD_AUDIO_FIRST && (int)c < CMD_AUDIO_FIRST + VIDEO_TRACKS_MAX &&
+            (int)c - CMD_AUDIO_FIRST < e->audio_count)
+            return e->audio_tracks[(int)c - CMD_AUDIO_FIRST].index == engine_audio_now(e);
+        if (e != NULL && (int)c >= CMD_SUBS_FIRST && (int)c < CMD_SUBS_FIRST + VIDEO_TRACKS_MAX &&
+            (int)c - CMD_SUBS_FIRST < e->sub_count)
+            return e->sub_tracks[(int)c - CMD_SUBS_FIRST].index == engine_sub_now(e);
+        if (e != NULL && (int)c >= CMD_CHAPTER_FIRST && (int)c < CMD_CHAPTER_FIRST + VIDEO_CHAPTERS_MAX)
+            return engine_chapter_at(e, player_position()) == (int)c - CMD_CHAPTER_FIRST;
+        return false;
+    }
+}
+
+static void set_full_screen(bool on)
+{
+    ui_s.full_screen = on;
+    (void)kui_full_screen(ui_s.kui, on);
+}
+
+void command_run(enum command c, enum kui_source source)
+{
+    if (source == KUI_SOURCE_AGENT && command_person_only(c)) {
+        osd("That is for the person only: an agent can't do it.");
+        return;                         /* kui refuses it first; twice safe */
+    }
+    if (!command_enabled(c))
+        return;
+    shown_again();
+    struct engine *e = player_engine();
+    switch (c) {
+    case CMD_OPEN:              choose(CMD_OPEN); break;
+    case CMD_OPEN_SUBTITLES:    choose(CMD_OPEN_SUBTITLES); break;
+    case CMD_CLOSE:
+        close_file();
+        p.error[0] = '\0';
+        set_title();
+        break;
+    case CMD_PROPERTIES:        ui_s.dialog = DIALOG_PROPERTIES; break;
+    case CMD_SNAPSHOT:          snapshot(); break;
+    case CMD_EXIT:              remember_window(); kui_quit(ui_s.kui, 0); break;
+    case CMD_PLAY_PAUSE:        set_paused(!(p.paused || p.ended) ? true : false); break;
+    case CMD_STOP:
+        seek_to(0, false);
+        if (!p.paused)
+            set_paused(true);
+        break;
+    case CMD_FROM_START:        seek_to(0, false); osd("From the start"); break;
+    case CMD_BACK:              seek_by(-p.seek_step); break;
+    case CMD_FORWARD:           seek_by(p.seek_step); break;
+    case CMD_BACK_BIG:          seek_by(-60); break;
+    case CMD_FORWARD_BIG:       seek_by(60); break;
+    case CMD_FRAME_BACK:        frame_step(false); break;
+    case CMD_FRAME_FORWARD:     frame_step(true); break;
+    case CMD_PREVIOUS_CHAPTER:  chapter_step(-1); break;
+    case CMD_NEXT_CHAPTER:      chapter_step(1); break;
+    case CMD_GO_TO:
+        format_time(player_position(), p.engine.duration >= 3600, ui_s.goto_text,
+                    sizeof ui_s.goto_text);
+        ui_s.goto_problem[0] = '\0';
+        ui_s.dialog = DIALOG_GOTO;
+        break;
+    case CMD_SLOWER:            set_speed(p.speed_tenths - 1); break;
+    case CMD_FASTER:            set_speed(p.speed_tenths + 1); break;
+    case CMD_NORMAL_SPEED:      set_speed(10); break;
+    case CMD_AB_REPEAT:         ab_repeat(); break;
+    case CMD_REPEAT:
+        p.repeat = !p.repeat;
+        osd(p.repeat ? "Repeat this video: on" : "Repeat this video: off");
+        break;
+    case CMD_PREVIOUS_VIDEO:    video_step(-1); break;
+    case CMD_NEXT_VIDEO:        video_step(1); break;
+    case CMD_VOLUME_UP:         set_volume((int)p.volume + 5, false); break;
+    case CMD_VOLUME_DOWN:       set_volume((int)p.volume - 5, false); break;
+    case CMD_MUTE:              set_volume((int)p.volume, !p.muted); break;
+    case CMD_NEXT_AUDIO: {
+        char text[160];
+        engine_next_audio(e, text, sizeof text);
+        osd("%s", text);
+        break;
+    }
+    case CMD_AUDIO_EARLIER:
+        set_delay(&p.audio_delay, p.audio_delay - DELAY_STEP, DELAY_MAX, "Sound");
+        break;
+    case CMD_AUDIO_LATER:
+        set_delay(&p.audio_delay, p.audio_delay + DELAY_STEP, DELAY_MAX, "Sound");
+        break;
+    case CMD_AUDIO_DELAY_RESET: set_delay(&p.audio_delay, 0, DELAY_MAX, "Sound"); break;
+    case CMD_SUBTITLES_OFF:     subs_choose(SUB_OFF); break;
+    case CMD_SUBTITLES_EXTERNAL: subs_choose(SUB_EXTERNAL); break;
+    case CMD_NEXT_SUBTITLES: {
+        char text[160];
+        engine_next_subtitle(e, text, sizeof text);
+        osd("%s", text);
+        picture_changed();
+        break;
+    }
+    case CMD_SUBS_EARLIER:
+        set_delay(&p.subs_delay, p.subs_delay - SUBS_DELAY_STEP, SUBS_DELAY_MAX, "Subtitles");
+        break;
+    case CMD_SUBS_LATER:
+        set_delay(&p.subs_delay, p.subs_delay + SUBS_DELAY_STEP, SUBS_DELAY_MAX, "Subtitles");
+        break;
+    case CMD_SUBS_DELAY_RESET:
+        set_delay(&p.subs_delay, 0, SUBS_DELAY_MAX, "Subtitles");
+        break;
+    case CMD_SUBS_BIGGER: case CMD_SUBS_SMALLER: {
+        int to = p.subs_size + (c == CMD_SUBS_BIGGER ? 25 : -25);
+        p.subs_size = to < 75 ? 75 : to > 200 ? 200 : to;
+        osd("Subtitle size %d %%", p.subs_size);
+        break;
+    }
+    case CMD_FULL_SCREEN:       set_full_screen(!ui_s.full_screen); break;
+    case CMD_LEAVE_FULL_SCREEN: set_full_screen(false); break;
+    case CMD_FIT:               p.fit = FIT_FIT; osd("Fit to the window"); break;
+    case CMD_FILL:              p.fit = FIT_FILL; osd("Fill the window (the edges cut)"); break;
+    case CMD_STRETCH:           p.fit = FIT_STRETCH; osd("Stretched to the window"); break;
+    case CMD_ORIGINAL_SIZE:     p.fit = FIT_ORIGINAL; osd("The video's own size"); break;
+    case CMD_ASPECT_AUTO:       p.aspect = ASPECT_AUTO; osd("Shape: as the file says"); break;
+    case CMD_ASPECT_16_9:       p.aspect = ASPECT_16_9; osd("Shape: 16:9"); break;
+    case CMD_ASPECT_4_3:        p.aspect = ASPECT_4_3; osd("Shape: 4:3"); break;
+    case CMD_ASPECT_21_9:       p.aspect = ASPECT_21_9; osd("Shape: 21:9 (2.39)"); break;
+    case CMD_ROTATE_RIGHT:      p.rotation = (p.rotation + 90) % 360; osd("Turned right"); break;
+    case CMD_ROTATE_LEFT:       p.rotation = (p.rotation + 270) % 360; osd("Turned left"); break;
+    case CMD_PLAYLIST:          ui_s.playlist_shown = !ui_s.playlist_shown; break;
+    case CMD_ALWAYS_CONTROLS:   ui_s.always_controls = !ui_s.always_controls; break;
+    case CMD_SETTINGS:          ui_s.dialog = DIALOG_SETTINGS; break;
+    case CMD_SHORTCUTS:         ui_s.dialog = DIALOG_SHORTCUTS; break;
+    case CMD_ABOUT:             ui_s.dialog = DIALOG_ABOUT; break;
+    case CMD_CLEAR_HISTORY:     ui_s.dialog = DIALOG_CLEAR; break;
+    default:
+        if ((int)c >= CMD_RECENT_FIRST && (int)c < CMD_RECENT_FIRST + RECENT_MAX) {
+            char path[VIDEO_PATH_MAX];
+            snprintf(path, sizeof path, "%s", p.recent[(int)c - CMD_RECENT_FIRST].path);
+            open_file(path);
+        } else if ((int)c >= CMD_SPEED_FIRST && (int)c <= CMD_SPEED_FIRST + SPEED_TENTHS_MAX) {
+            set_speed((int)c - CMD_SPEED_FIRST);
+        } else if (e != NULL && (int)c >= CMD_AUDIO_FIRST && (int)c < CMD_AUDIO_FIRST + VIDEO_TRACKS_MAX) {
+            const struct track *t = &e->audio_tracks[(int)c - CMD_AUDIO_FIRST];
+            if (engine_choose_audio(e, t->index))
+                osd("Sound: %s", t->label);
+        } else if (e != NULL && (int)c >= CMD_SUBS_FIRST && (int)c < CMD_SUBS_FIRST + VIDEO_TRACKS_MAX) {
+            subs_choose(e->sub_tracks[(int)c - CMD_SUBS_FIRST].index);
+        } else if (e != NULL && (int)c >= CMD_CHAPTER_FIRST &&
+                   (int)c < CMD_CHAPTER_FIRST + VIDEO_CHAPTERS_MAX) {
+            const struct chapter *ch = &e->chapters[(int)c - CMD_CHAPTER_FIRST];
+            seek_to(ch->start, false);
+            osd("%s", ch->title);
+        }
+        break;
+    }
+    picture_changed();                  /* the shape, a message: drawn again */
+}
+
+/* -------------------------------------------------------- the settings */
+
+static void setting(const struct kui_msg *m, int which)
+{
+    if (m->source == KUI_SOURCE_AGENT)
+        return;                         /* person-only (kui refused it first) */
+    struct settings *s = p.prefs;
+    switch (which) {
+    case SET_RESUME:
+        p.resume_on = m->value != 0;
+        settings_set_bool(s, "player", "resume", p.resume_on);
+        break;
+    case SET_AUTO_NEXT:
+        p.auto_next = m->value != 0;
+        settings_set_bool(s, "player", "auto_next", p.auto_next);
+        break;
+    case SET_WHEEL_SEEKS:
+        p.wheel_seeks = m->value != 0;
+        settings_set_bool(s, "player", "wheel_seeks", p.wheel_seeks);
+        break;
+    case SET_SEEK_STEP:
+        if (m->value >= 1 && m->value <= 60) {
+            p.seek_step = (int)m->value;
+            settings_set_int(s, "player", "seek_step", p.seek_step);
+        }
+        break;
+    case SET_SUBS_SIZE:
+        if (m->value >= 75 && m->value <= 200) {
+            p.subs_size = (int)m->value;
+            settings_set_int(s, "subtitles", "size", p.subs_size);
+        }
+        break;
+    case SET_SUBS_BOX:
+        p.subs_box = m->value != 0;
+        settings_set_bool(s, "subtitles", "box", p.subs_box);
+        break;
+    default: {
+        /* the scaling's radios: SET_SCALER + which */
+        static const char *const names[] = { "bilinear", "bicubic", "fast", "point" };
+        int i = which - SET_SCALER;
+        if (i < 0 || i >= 4)
+            return;
+        snprintf(p.scaler, sizeof p.scaler, "%s", names[i]);
+        settings_set_string(s, "video", "scaler", p.scaler);
+        break;
+    }
+    }
+    if (!p.test && settings_dirty(s))
+        settings_save(s);
+    picture_changed();
+}
+
+static void clear_history(const struct kui_msg *m)
+{
+    if (m->source == KUI_SOURCE_AGENT)
+        return;
+    p.recent_count = 0;
+    save_recent();
+    settings_set_list(p.prefs, "resume", "files", NULL, 0);
+    settings_set_list(p.prefs, "resume", "positions", NULL, 0);
+    if (!p.test && settings_dirty(p.prefs))
+        settings_save(p.prefs);
+    ui_s.dialog = DIALOG_NONE;
+    osd("The recent videos and their places are forgotten.");
+}
+
+/* ------------------------------------------------------- time passing */
+
+/* The picture due at `at_ns` (a refresh's time, or now). */
+static void pick(uint64_t at_ns)
+{
+    if (!p.loaded || p.stepped)
+        return;
+    struct engine *e = &p.engine;
+    bool want = (!p.paused && !p.ended) || p.cur.frame == NULL || p.cur.serial != e->serial;
+    /* Paused, the clock stays where the pause was: after a seek back it
+     * would let the pictures up to there through as well, so paused (or
+     * ended) only the first picture of the seek is taken. */
+    double clock = !p.paused && !p.ended ? engine_clock(e, at_ns) + p.audio_delay : -1e9;
+    if (want && engine_pick(e, clock, &p.cur)) {
+        picture_changed();
+        if (ui_s.window_test && p.cur.frame != NULL && p.cur.pts != p.wt.last_pts) {
+            if (p.cur.pts < p.wt.last_pts && p.wt.presented > 0)
+                p.wt.out_of_order = true;
+            p.wt.presented++;
+            p.wt.last_pts = p.cur.pts;
+        }
+    }
+}
+
+/* The window test's steps: full screen, a second and five pictures
+ * played, paused (the play sign gone), a pixel of the picture found where
+ * it was painted, the runner asked whether the screen shows it. */
+static void window_test_step(void)
+{
+    if (now_ms() > p.wt.deadline) {
+        int32_t w = 0, h = 0, work = 0;
+        wm_screen_size(&w, &h, &work);
+        printf("video --selftest window: gave up after %d s (stage %d: full screen %s, the "
+               "picture %dx%d of a %dx%d screen, %ld pictures, at %.2f s, %s)\n",
+               WINDOW_TEST_MS / 1000, p.wt.stage, kui_app_full_screen(ui_s.kui) ? "yes" : "no",
+               (int)ui_s.picture_w, (int)ui_s.picture_h, (int)w, (int)h, p.wt.presented,
+               p.loaded ? engine_position(&p.engine) : -1.0,
+               p.loaded ? "loaded" : p.error[0] ? p.error : "nothing open");
+        kui_quit(ui_s.kui, 1);
+        return;
+    }
+    if (!p.loaded)
+        return;
+    int32_t sw = 0, sh = 0, work = 0;
+    switch (p.wt.stage) {
+    case 0:
+        wm_screen_size(&sw, &sh, &work);
+        if (ui_s.picture_w == sw && ui_s.picture_h == sh && p.wt.presented >= 5 &&
+            engine_position(&p.engine) >= 1.0) {
+            set_paused(true);
+            p.wt.stage = 1;
+        }
+        break;
+    case 1:
+        if (ui_s.flash_until == 0 && ui_s.osd_until == 0) {
+            picture_probe_request();
+            p.wt.stage = 2;
+        }
+        break;
+    case 2: {
+        int32_t x, y;
+        uint32_t rgb;
+        if (!picture_probe_result(&x, &y, &rgb))
+            break;
+        if (rgb == 0) {
+            printf("video --selftest window: no picture drawn in the middle row\n");
+            p.wt.probe = -1;
+            kui_quit(ui_s.kui, 1);
+            break;
+        }
+        printf("video --selftest window: drew %06x at %d,%d\n", (unsigned)rgb, (int)x, (int)y);
+        struct stat st;
+        p.wt.probe = 2;                 /* no runner: nobody to ask */
+        if (stat(PROBE_DIR, &st) == 0) {
+            remove(ANSWER_FILE);
+            FILE *f = fopen(PROBE_FILE ".new", "w");
+            if (f != NULL) {
+                fprintf(f, "%d %d %06x\n", (int)x, (int)y, (unsigned)rgb);
+                if (fclose(f) == 0 && rename(PROBE_FILE ".new", PROBE_FILE) == 0)
+                    p.wt.probe = 0;
+            }
+        }
+        p.wt.stage = 3;
+        break;
+    }
+    case 3: {
+        FILE *f = p.wt.probe == 0 ? fopen(ANSWER_FILE, "r") : NULL;
+        if (f != NULL) {
+            char line[200] = "";
+            if (fgets(line, sizeof line, f) != NULL) {
+                p.wt.probe = strncmp(line, "ok", 2) == 0 ? 1 : -1;
+                printf("video --selftest window: the screen probe says: %s", line);
+            }
+            fclose(f);
+        }
+        if (p.wt.probe == 0)
+            break;
+        const char *probe = p.wt.probe == 1 ? "on the screen"
+                          : p.wt.probe == 2 ? "not checked on the screen (no runner)"
+                                            : "NOT ON THE SCREEN";
+        printf("video --selftest window: %ld pictures presented%s, %ld dropped, a paused "
+               "picture shown, %s\n", p.wt.presented, p.wt.out_of_order ? " OUT OF ORDER"
+                                                                         : " in order",
+               p.engine.dropped, probe);
+        kui_quit(ui_s.kui, !p.wt.out_of_order && p.wt.probe > 0 ? 0 : 1);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void ended(void)
+{
+    struct engine *e = &p.engine;
+    char why[200];
+    enum engine_stop stop = engine_stopped(e, why, sizeof why);
+    if (stop == STOP_NONE && p.repeat) {
+        seek_to(0, false);
+        return;
+    }
+    if (stop == STOP_NONE && p.auto_next && p.playlist_at >= 0 &&
+        (size_t)(p.playlist_at + 1) < p.playlist.count && !p.test) {
+        remember_position();
+        open_in_folder(p.playlist_at + 1);
+        return;
+    }
+    p.ended = true;
+    snprintf(p.stopped, sizeof p.stopped, "%s", stop == STOP_NONE ? "" : why);
+    engine_pause(e, true);
+    frames_on(false);
+    remember_position();
+    picture_changed();
+}
+
+static bool controls_wanted(void)
+{
+    if (!p.loaded || ui_s.always_controls || p.paused || p.ended || ui_s.seeking ||
+        ui_s.dialog != DIALOG_NONE || ui_s.menu_open != MENU_NONE)
+        return true;
+    if (ui_s.pointer_on_controls)
+        return true;
+    return now_ms() - ui_s.motion_ms < CONTROLS_MS;
+}
+
+/* The tick runs fast only while it has something to follow: a film
+ * playing, a drag, a flash, the window test. Else a few times a second
+ * (no wake-ups for nothing). */
+static void tick_rate(void)
+{
+    bool fast = player_playing() || ui_s.seeking || ui_s.flash_until != 0 || ui_s.window_test ||
+                (p.loaded && p.cur.frame == NULL);
+    uint32_t ms = fast ? TICK_MS : TICK_IDLE_MS;
+    if (ms == p.tick_ms && ui_s.tick_timer > 0)
+        return;
+    if (ui_s.tick_timer > 0)
+        kui_timer_stop(ui_s.kui, ui_s.tick_timer);
+    int id = kui_timer_start(ui_s.kui, MSG_TICK, ms, true);
+    ui_s.tick_timer = id > 0 ? id : 0;
+    p.tick_ms = id > 0 ? ms : 0;
+}
+
+static void tick(void)
+{
+    uint64_t now = now_ms();
+    /* a full screen the desktop refused was taken back (kui_full_screen) */
+    ui_s.full_screen = kui_app_full_screen(ui_s.kui);
+    if (p.stop_soon) {
+        kui_quit(ui_s.kui, 0);
+        return;
+    }
+    if (ui_s.window_test)
+        window_test_step();
+    if (ui_s.seeking && now - ui_s.seek_sent_ms >= DRAG_SEEK_MS)
+        seek_pending_now();
+    if (p.loaded) {
+        struct engine *e = &p.engine;
+        if (!p.ended && p.stopped[0])
+            p.stopped[0] = '\0';
+        /* No refreshes coming - paused, the window hidden or minimized, a
+         * self-test: the picture is picked here, so the decoder never
+         * waits for a window nobody sees. */
+        if (kui_app_frames(ui_s.kui) == 0 || now - p.last_frame_ms > 100)
+            pick(uptime_ns());
+        if (!p.paused && !p.ended && !p.stepped && engine_ended(e))
+            ended();
+        if (e->seek_failed) {
+            e->seek_failed = false;
+            osd("This file can't be searched; it plays on from where it was.");
+        }
+        double a, b;
+        if (player_ab(&a, &b) && !p.paused && engine_position(e) >= b)
+            seek_to(a, false);
+        long second = (long)player_position();
+        if (second != p.shown_second)
+            p.shown_second = second;    /* the time on the bar: view reads it */
+    }
+    bool shown = controls_wanted();
+    if (shown != ui_s.controls_shown) {
+        ui_s.controls_shown = shown;
+        picture_changed();              /* the subtitles move up or down */
+    }
+    if (ui_s.osd_until != 0 && ui_s.osd_until <= now) {
+        ui_s.osd_until = 0;
+        picture_changed();
+    }
+    if (ui_s.flash_until != 0 && ui_s.flash_until <= now) {
+        ui_s.flash_until = 0;
+        picture_changed();
+    }
+    tick_rate();
+}
+
+/* The bar's place, seeked (and the bar back to the film's position). */
+static void seek_pending_now(void)
+{
+    if (!ui_s.seeking)
+        return;
+    ui_s.seeking = false;
+    ui_s.seek_sent_ms = now_ms();
+    seek_to(ui_s.seek_tenths / 10.0, false);
+}
+
+/* ------------------------------------------------- pointer and keys */
+
+static void on_picture(const struct kui_msg *m)
+{
+    switch (m->what) {
+    case KUI_WHAT_HOVER:
+        ui_s.pointer_on_controls = false;
+        ui_s.motion_ms = now_ms();
+        break;
+    case KUI_WHAT_LEAVE:
+        /* into the controls over the picture (they stay), or out of the
+         * window (they go as usual) */
+        ui_s.pointer_on_controls = m->y >= ui_s.picture_h - ui_controls_height(
+                                                kui_scale(kui_app_ui(ui_s.kui))) - 8 &&
+                                   m->y < ui_s.picture_h && m->x >= 0 &&
+                                   m->x < ui_s.picture_w;
+        break;
+    case KUI_WHAT_DOWN:
+        ui_s.motion_ms = now_ms();
+        if (m->last == 2 && m->source == KUI_SOURCE_PERSON)
+            set_full_screen(!ui_s.full_screen);
+        break;
+    case KUI_WHAT_UP:
+        /* A click: play / pause. A double-click is two of them and full
+         * screen between, so the film plays on as it did. */
+        if (m->value == 1 && p.loaded)
+            command_run(CMD_PLAY_PAUSE, (enum kui_source)m->source);
+        break;
+    case KUI_WHAT_WHEEL:
+        if (m->modifiers & KUI_MOD_CTRL)
+            break;
+        if (p.wheel_seeks)
+            seek_by(m->value > 0 ? -p.seek_step : p.seek_step);
+        else
+            set_volume((int)p.volume - (int)m->value * 5, false);
+        break;
+    case KUI_WHAT_MENU:
+        ui_s.menu_open = MENU_POPUP;
+        ui_s.menu_from_bar = false;
+        ui_s.menu_generation++;
+        ui_s.popup_x = m->x;
+        ui_s.popup_y = m->y;
+        break;
+    case KUI_WHAT_SIZE:
+        /* its laid-out size in pixels: .value across, .last down */
+        if (m->value < 0 || m->value > 32768 || m->last < 0 || m->last > 32768)
+            break;
+        ui_s.picture_w = (int32_t)m->value;
+        ui_s.picture_h = (int32_t)m->last;
+        picture_changed();
+        break;
+    default:
+        break;
+    }
+}
+
+/* Keys nothing else took: the letters a player has (typed text), Esc. */
+static void on_keys(const struct kui_msg *m)
+{
+    if (m->what == KUI_WHAT_KEY) {
+        if (m->value == KUI_KEY_ESCAPE && m->last == 0) {
+            if (ui_s.full_screen)
+                command_run(CMD_LEAVE_FULL_SCREEN, KUI_SOURCE_PERSON);
+            else if (ui_s.playlist_shown)
+                ui_s.playlist_shown = false;
+        }
+        return;
+    }
+    if (m->what != KUI_WHAT_TEXT || m->text_len != 1)
+        return;
+    static const struct { char c; enum command cmd; } keys[] = {
+        { 'm', CMD_MUTE }, { 'M', CMD_MUTE }, { 'f', CMD_FULL_SCREEN }, { 'F', CMD_FULL_SCREEN },
+        { 's', CMD_NEXT_SUBTITLES }, { 'S', CMD_NEXT_SUBTITLES }, { 'a', CMD_NEXT_AUDIO },
+        { 'A', CMD_NEXT_AUDIO }, { '[', CMD_SLOWER }, { ']', CMD_FASTER },
+        { '\\', CMD_NORMAL_SPEED }, { '.', CMD_FRAME_FORWARD }, { ',', CMD_FRAME_BACK },
+        { 'l', CMD_AB_REPEAT }, { 'L', CMD_AB_REPEAT }, { 'z', CMD_SUBS_EARLIER },
+        { 'x', CMD_SUBS_LATER }, { '-', CMD_AUDIO_EARLIER }, { '+', CMD_AUDIO_LATER },
+        { '=', CMD_AUDIO_LATER }, { 'p', CMD_PLAYLIST }, { 'P', CMD_PLAYLIST },
+        { 'i', CMD_PROPERTIES }, { 'I', CMD_PROPERTIES }, { '?', CMD_SHORTCUTS },
+    };
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++)
+        if (m->text[0] == keys[i].c) {
+            command_run(keys[i].cmd, (enum kui_source)m->source);
+            return;
+        }
+}
+
+/* ---------------------------------------------------------------- setup */
+
+int player_setup(kui_app *app, void *user)
+{
+    (void)user;
+    ui_s.kui = app;
+    p.test = ui_s.headless || ui_s.window_test;
+    p.prefs = settings_open("video");
+    p.speed_tenths = 10;
+    if (p.prefs == NULL)
+        return -ENOMEM;
+    if (p.test)
+        test_settings();
+    else
+        load_settings();
+    ui_s.tick_timer = kui_timer_start(app, MSG_TICK, TICK_MS, true);
+    if (ui_s.tick_timer < 0)
+        return ui_s.tick_timer;
+    p.tick_ms = TICK_MS;
+    (void)kui_accept_drops(app, MSG_DROP);      /* -ENOSYS headless: no drops there */
+    ui_s.motion_ms = now_ms();
+    if (ui_s.window_test) {
+        p.wt.deadline = now_ms() + WINDOW_TEST_MS;
+        set_full_screen(true);
+    }
+    set_title();
+    return 0;
+}
+
+void player_stop_soon(void)
+{
+    p.stop_soon = 1;
+}
+
+/* The self-test's: everything back as a fresh start (after player_end),
+ * and a fixed list of recent videos for its pictures. */
+void player_reset(void)
+{
+    memset(&p, 0, sizeof p);
+    p.ab_a = p.ab_b = -1;
+    p.playlist_at = -1;
+    memset(&ui_s, 0, sizeof ui_s);
+    ui_s.menu_open = MENU_NONE;
+}
+
+void player_test_recent(const struct recent *list, size_t n)
+{
+    p.recent_count = n < RECENT_MAX ? n : RECENT_MAX;
+    memcpy(p.recent, list, p.recent_count * sizeof *list);
+}
+
+/* A still picture for the self-test's pictures: no flash, no message. */
+void player_test_quiet(void)
+{
+    ui_s.flash_until = ui_s.osd_until = 0;
+    ui_s.osd[0] = '\0';
+    picture_changed();
+}
+
+void player_open(const char *path)
+{
+    open_file(path);
+}
+
+void player_end(void)
+{
+    close_file();
+    save_settings();
+    playlist_free(&p.playlist);
+    playlist_free(&p.reading.list);
+    free(p.srt.data);
+    p.srt.data = NULL;
+    pictures_free();
+    icons_free();
+    ui_free();
+    if (p.prefs != NULL)
+        settings_close(p.prefs);
+    p.prefs = NULL;
+}
+
+/* The window test's hooks (main.c). */
+bool player_paused(void) { return p.paused; }
+void player_pause(bool paused) { set_paused(paused); }
+
+static void dropped(const struct kui_msg *m)
+{
+    const struct wm_drag_info *d = m->raw;
+    if (d == NULL || m->source != KUI_SOURCE_PERSON)
+        return;
+    bool ok = d->count >= 1 && d->paths != NULL && d->paths[0] != NULL &&
+              d->paths[0][0] == '/' && strlen(d->paths[0]) < VIDEO_PATH_MAX;
+    bool video = ok && video_name(d->paths[0]);
+    bool srt = ok && p.loaded && strlen(d->paths[0]) > 4 &&
+               strcasecmp(d->paths[0] + strlen(d->paths[0]) - 4, ".srt") == 0;
+    switch (m->last) {
+    case KUI_DROP_ENTER:
+    case KUI_DROP_OVER:
+        (void)kui_drag_answer(ui_s.kui, (uint32_t)m->value, video || srt ? WM_DRAG_COPY : 0);
+        break;
+    case KUI_DROP_DROP:
+        if (video) {
+            char path[VIDEO_PATH_MAX];
+            snprintf(path, sizeof path, "%s", d->paths[0]);
+            open_file(path);
+        } else if (srt && p.srt_task == 0) {
+            snprintf(p.srt.path, sizeof p.srt.path, "%s", d->paths[0]);
+            int id = kui_task_start(ui_s.kui, MSG_SUBS_READ, srt_work, &p.srt);
+            p.srt_task = id > 0 ? id : 0;
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void player_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)app;
+    (void)state;
+    (void)user;
+    switch (m->msg) {
+    case MSG_COMMAND:
+        if (ui_s.menu_open != MENU_NONE) {
+            ui_s.menu_open = MENU_NONE;
+            ui_s.menu_generation++;
+        }
+        command_run((enum command)m->value, (enum kui_source)m->source);
+        break;
+    case MSG_PICTURE:   on_picture(m); break;
+    case MSG_SEEK:
+        if (!p.loaded)
+            break;
+        /* While dragged the bar shows where it is and the film follows a
+         * few times a second; the last place is seeked by the tick. */
+        ui_s.seek_tenths = (int32_t)m->value;
+        ui_s.seeking = true;
+        tick_rate();
+        if (now_ms() - ui_s.seek_sent_ms >= DRAG_SEEK_MS)
+            seek_pending_now();
+        shown_again();
+        break;
+    case MSG_VOLUME:    set_volume((int)m->value, false); shown_again(); break;
+    case MSG_FRAME:
+        p.last_frame_ms = now_ms();
+        pick((uint64_t)m->value);
+        break;
+    case MSG_TICK:      tick(); break;
+    case MSG_KEYS:      on_keys(m); break;
+    case MSG_MENU_TITLE: {
+        /* A menu title is a toggle: .value is its new state, so which
+         * menu it is comes from the element. */
+        int which = MENU_NONE;
+        for (int i = 0; i < MENU_COUNT && which == MENU_NONE; i++)
+            if (m->element == ui_menu_title_id(i))
+                which = i;
+        if (which == MENU_NONE)
+            break;
+        ui_s.menu_open = ui_s.menu_open == which && !ui_s.menu_from_bar ? MENU_NONE : which;
+        ui_s.menu_from_bar = false;
+        ui_s.menu_generation++;
+        break;
+    }
+    case MSG_MENU_POPUP:
+        /* a button of the controls: its menu above it */
+        if (m->value == MENU_MORE || (m->value >= 0 && m->value < MENU_COUNT)) {
+            ui_s.menu_open = (int)m->value;
+            ui_s.menu_from_bar = true;
+            ui_s.menu_generation++;
+            shown_again();
+        }
+        break;
+    case MSG_MENU_CLOSE:
+        ui_s.menu_open = MENU_NONE;
+        ui_s.menu_generation++;
+        break;
+    case MSG_CHOSEN:    chosen(m); break;
+    case MSG_DROP:      dropped(m); break;
+    case MSG_CLOSE:
+        remember_window();
+        kui_quit(ui_s.kui, 0);
+        break;
+    case MSG_DIALOG_CLOSE: ui_s.dialog = DIALOG_NONE; break;
+    case MSG_GOTO_TEXT:
+        /* the dialog's field: Go to's time, or the typed path */
+        if (ui_s.dialog == DIALOG_TYPED_OPEN) {
+            if (m->source != KUI_SOURCE_PERSON || m->text_len >= sizeof ui_s.typed_path)
+                break;
+            memcpy(ui_s.typed_path, m->text, m->text_len);
+            ui_s.typed_path[m->text_len] = '\0';
+            ui_s.typed_problem[0] = '\0';
+            if (m->value == KUI_EDIT_SUBMIT)
+                typed_open();
+        } else if (ui_s.dialog == DIALOG_GOTO) {
+            if (m->text_len >= sizeof ui_s.goto_text)
+                break;
+            memcpy(ui_s.goto_text, m->text, m->text_len);
+            ui_s.goto_text[m->text_len] = '\0';
+            ui_s.goto_problem[0] = '\0';
+            if (m->value == KUI_EDIT_SUBMIT)
+                go_to();
+        }
+        break;
+    case MSG_GOTO_OK:
+        if (ui_s.dialog == DIALOG_GOTO)
+            go_to();
+        else if (ui_s.dialog == DIALOG_TYPED_OPEN && m->source == KUI_SOURCE_PERSON)
+            typed_open();
+        break;
+    case MSG_PLAYLIST_ITEM:
+        if (m->what == KUI_WHAT_ACTIVATE || m->what == KUI_WHAT_PRESS)
+            open_in_folder(m->value);
+        break;
+    case MSG_RECENT_ITEM:
+        if ((m->what == KUI_WHAT_PRESS || m->what == KUI_WHAT_ACTIVATE) && m->value >= 0 &&
+            m->value < RECENT_MAX)
+            command_run((enum command)(CMD_RECENT_FIRST + m->value), (enum kui_source)m->source);
+        break;
+    case MSG_PLAYLIST_READ: folder_read(m); break;
+    case MSG_SUBS_READ: subs_read(m); break;
+    case MSG_CLEAR_CONFIRM: clear_history(m); break;
+    default:
+        if (m->msg > MSG_SETTING && m->msg <= MSG_SETTING + SET_SCALER + 3)
+            setting(m, (int)(m->msg - MSG_SETTING));
+        break;
+    }
+}

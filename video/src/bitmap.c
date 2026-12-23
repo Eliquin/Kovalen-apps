@@ -310,14 +310,14 @@ void draw_bitmap_subtitle(struct gfx_surface *s, int32_t px, int32_t py, int32_t
         struct gfx_rect r = c->place[i];
         for (int32_t y = 0; y < r.h; y++) {
             int32_t dy = py + r.y + y;
-            if (dy < 0 || dy >= s->height)
-                continue;
+            if (dy < s->clip.y || dy >= s->clip.y + s->clip.h)
+                continue;               /* the surface's clip: kui's area */
             const uint32_t *src = c->scaled[i] + (size_t)y * r.w;
             uint32_t *dst = s->pixels + (size_t)dy * s->stride;
             for (int32_t x = 0; x < r.w; x++) {
                 int32_t dx = px + r.x + x;
                 uint32_t p = src[x], a = p >> 24;
-                if (a == 0 || dx < 0 || dx >= s->width)
+                if (a == 0 || dx < s->clip.x || dx >= s->clip.x + s->clip.w)
                     continue;
                 if (a == 255) {
                     dst[dx] = p & 0xFFFFFF;
