@@ -54,6 +54,11 @@
 #define VIDEO_TRACKS_MAX    32          /* sound and subtitle tracks listed         */
 #define VIDEO_SUBS_MAX      512         /* subtitles kept from the file at once     */
 #define VIDEO_TEXT_MAX      1024        /* one subtitle's text                      */
+#define SOUND_RATE_MIN      1000        /* a sound track's rate, Hz: outside, refused */
+#define SOUND_RATE_MAX      768000
+#define SOUND_FRAME_MAX     (1 << 20)   /* one decoded frame resampled, at most     */
+#define SEEK_MAX_SECONDS    1e9         /* a seek's target, at most (about 31 years) */
+#define SNAPSHOT_PIXELS_MAX (40LL << 20) /* a snapshot's pixels (8K is 33M)        */
 #define VIDEO_RATE          48000       /* the sound we write: 48 kHz stereo s16    */
 #define VIDEO_STREAM_MS     300         /* the sound stream's buffer                */
 
@@ -62,12 +67,20 @@
 struct subtitle {
     double start, end;                  /* seconds, the file's own times            */
     char  *text;                        /* UTF-8, lines split by '\n'; malloc'd     */
+    size_t order;                       /* as read: ties keep the file's order      */
 };
 
+/* Kept in order of start. `longest` is an upper bound on end - start, so
+ * the text at a time is found by a binary search and a bounded look back
+ * (a hostile .srt can hold many thousands of cues). */
 struct sub_list {
     struct subtitle *items;
     size_t count, capacity;
+    double longest;
 };
+
+#define SRT_CUES_MAX  100000            /* an .srt's cues kept, at most              */
+#define SUBS_SHOWN_LOOKBACK 256         /* cues looked at before a time, at most     */
 
 void sub_list_clear(struct sub_list *l);
 bool sub_list_add(struct sub_list *l, double start, double end, const char *text);
@@ -88,7 +101,15 @@ bool sub_sidecar_path(const char *video, char *out, size_t size);
  * ("ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text") or
  * plain text, with the styling ({\i1}, \N ...) taken out. */
 void sub_plain_text(const char *ass, bool is_ass, char *out, size_t size);
-/* Valid UTF-8? */
+/* A time typed by a person or an agent ("1:05:30", "12:00", "90", "90s")
+ * in seconds; -1 when it isn't one. */
+double video_parse_time(const char *t);
+/* Outside text made fit to show, in place: control characters become
+ * spaces (a newline stays if keep_newlines), bytes that aren't UTF-8
+ * become '?', a character cut off at the end goes. */
+void video_text_fix(char *s, bool keep_newlines);
+/* Valid UTF-8 (RFC 3629: no overlong forms, surrogates or code points past
+ * U+10FFFF)? */
 bool sub_utf8_valid(const char *s, size_t n);
 
 /* bitmap.c: picture subtitles (PGS, DVD; K340). A subtitle is up to
@@ -401,10 +422,10 @@ bool engine_choose_audio(struct engine *e, int index);
  * choice (a stream, SUB_OFF or SUB_EXTERNAL), as last asked for. */
 int  engine_audio_now(struct engine *e);
 int  engine_sub_now(struct engine *e);
-/* Subtitles from an .srt the person chose (its bytes): they replace the
- * file beside the video and are shown. The number read, or -1 (nothing
- * in it, or no memory: the old ones stay). */
-long engine_load_srt(struct engine *e, const char *data, size_t size, bool *latin1);
+/* Subtitles from an .srt the person chose (parsed off the UI thread by
+ * sub_parse_srt): they replace the file beside the video and are shown.
+ * The engine takes the list (*l is left empty). */
+void engine_set_srt(struct engine *e, struct sub_list *l, bool latin1);
 /* The chapter playing at `position` (seconds from the start), -1: none. */
 int  engine_chapter_at(const struct engine *e, double position);
 /* The subtitle text on at media time t (0: none). */

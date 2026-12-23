@@ -864,8 +864,13 @@ static void sound_frame(struct engine *e, struct sound_state *ss, AVFrame *frame
     ss->next_pts = pts + length;
     if (pts + length <= ss->target)
         return;                             /* before the seek's target */
+    /* A hostile file can claim any rate: 1 Hz would make every frame
+     * hundreds of megabytes once resampled. Real sound is 1 kHz-768 kHz,
+     * and one frame's output is bounded (about 22 s at 48 kHz). */
+    if (frame->sample_rate < SOUND_RATE_MIN || frame->sample_rate > SOUND_RATE_MAX)
+        return;
     int room = swr_get_out_samples(ss->swr, frame->nb_samples);
-    if (room <= 0)
+    if (room <= 0 || room > SOUND_FRAME_MAX)
         return;
     if (room > ss->buffer_frames) {
         av_freep(&ss->buffer);
@@ -884,9 +889,10 @@ static void sound_frame(struct engine *e, struct sound_state *ss, AVFrame *frame
     const int16_t *samples = (const int16_t *)ss->buffer;
     /* Cut within the frame at the target. */
     if (pts < ss->target) {
-        int skip = (int)((ss->target - pts) * VIDEO_RATE);
-        if (skip >= got)
+        double skip_d = (ss->target - pts) * VIDEO_RATE;     /* compared first: */
+        if (!(skip_d < got))                                /* no int overflow */
             return;
+        int skip = (int)skip_d;
         samples += skip * 2;
         got -= skip;
         pts = ss->target;
@@ -1216,8 +1222,10 @@ static void request_seek(struct engine *e, double absolute, int audio, int sub)
 
 void engine_seek(struct engine *e, double position)
 {
-    if (position < 0)
-        position = 0;
+    if (!(position >= 0))
+        position = 0;                               /* and NaN */
+    if (position > SEEK_MAX_SECONDS)                /* the length unknown: a typed */
+        position = SEEK_MAX_SECONDS;                /* 1e300 must not overflow ts */
     if (e->duration > 0 && position > e->duration)
         position = e->duration;
     pthread_mutex_lock(&e->lock);
@@ -1352,25 +1360,16 @@ int engine_sub_now(struct engine *e)
     return now;
 }
 
-long engine_load_srt(struct engine *e, const char *data, size_t size, bool *latin1)
+void engine_set_srt(struct engine *e, struct sub_list *l, bool latin1)
 {
-    struct sub_list l = { 0 };
-    bool l1 = false;
-    long n = sub_parse_srt(&l, data, size, &l1);
-    if (n <= 0) {
-        sub_list_clear(&l);
-        return -1;
-    }
     pthread_mutex_lock(&e->lock);
     struct sub_list old = e->external;
-    e->external = l;
-    e->external_latin1 = l1;
+    e->external = *l;
+    e->external_latin1 = latin1;
     pthread_mutex_unlock(&e->lock);
+    memset(l, 0, sizeof *l);                        /* the engine's now */
     sub_list_clear(&old);
-    if (latin1 != NULL)
-        *latin1 = l1;
     engine_choose_subtitle(e, SUB_EXTERNAL);
-    return n;
 }
 
 int engine_chapter_at(const struct engine *e, double position)
@@ -1456,6 +1455,7 @@ static void describe_track(AVStream *st, int number, char *out, size_t size)
         n += (size_t)snprintf(out + n, size - n, "%s, ", lang->value);
     if (n < size)
         snprintf(out + n, size - n, "%s%s", avcodec_get_name(par->codec_id), channels);
+    video_text_fix(out, false);             /* the file's title and language */
 }
 
 static bool text_subtitles(enum AVCodecID id)
@@ -1574,17 +1574,9 @@ int engine_open(struct engine *e, const char *path, const struct engine_options 
         struct chapter *ch = &e->chapters[e->chapter_count++];
         ch->start = at;
         const AVDictionaryEntry *t = av_dict_get(c->metadata, "title", NULL, 0);
-        if (t != NULL && t->value != NULL && sub_utf8_valid(t->value, strlen(t->value)) &&
-            t->value[0] != '\0') {
-            size_t n = 0;
-            /* control characters out; cut on a whole character */
-            for (const char *q = t->value; *q && n + 1 < sizeof ch->title; q++)
-                ch->title[n++] = (unsigned char)*q < 0x20 ? ' ' : *q;
-            /* stopped mid-character (the copy is byte for byte): back
-             * to that character's start */
-            while (n > 0 && ((unsigned char)t->value[n] & 0xC0) == 0x80)
-                n--;
-            ch->title[n] = '\0';
+        if (t != NULL && t->value != NULL && t->value[0] != '\0') {
+            snprintf(ch->title, sizeof ch->title, "%s", t->value);
+            video_text_fix(ch->title, false);   /* controls, bad UTF-8, the cut */
         } else {
             snprintf(ch->title, sizeof ch->title, "Chapter %d", e->chapter_count);
         }

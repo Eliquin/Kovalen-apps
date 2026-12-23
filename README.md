@@ -11,7 +11,7 @@ drag-and-drop find it exactly as they find a system program.
 
 | Folder   | App          | What it is |
 |----------|--------------|------------|
-| `video/` | Video Player | Films and series (MKV, MP4, AVI, WebM...) on Kovalen UI (kui 1.2): floating controls that hide while it plays, chapters, sound and subtitle tracks and their delays, .srt files, speed 0.5x-2.0x with the pitch kept, A-B repeat, a picture at a time, the folder's videos (next one played at the end), fit/fill/shape/turn, snapshots, going on where you stopped, recent videos; local only (no network, no account), built on FFmpeg and dav1d |
+| `video/` | Video Player | Films and series (MKV, MP4, AVI, WebM...) on Kovalen UI (kui 1.2): floating controls that hide while it plays, chapters, sound and subtitle tracks and their delays, .srt files, speed 0.5x-2.0x with the pitch kept, A-B repeat, a picture at a time, the folder's videos (next one played at the end), fit/fill/shape/turn, snapshots, going on where you stopped, recent videos; local only (no network, no account); agents control playback and may move within the folder the person opened, while opening other files, snapshots, full screen, settings and history stay the person's; built on FFmpeg and dav1d |
 | `tcc/` | Tiny C Compiler | TinyCC with musl: compiles C programs on Kovalen itself (`tcc hello.c -o hello` in the Terminal); fetched at a fixed commit and built unchanged with Kovalen's musl, no TinyCC source in this repository |
 | `snake/` | Snake        | The snake game in the Terminal: arrows or WASD to steer, P to pause, Q to quit |
 | `invaders/` | Space Invaders | Shoot the descending aliens in the Terminal: arrows or A/D to move, Space to fire, P to pause, Q to quit |

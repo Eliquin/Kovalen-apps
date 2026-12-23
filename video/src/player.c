@@ -40,6 +40,7 @@
 #include "ui.h"
 #include "kovalen.h"
 #include "settings.h"
+#include "gfx/bmp.h"
 #include "gfx/system.h"
 #include "wm/wm.h"
 
@@ -70,7 +71,16 @@ struct ui_state ui_s = { .menu_open = MENU_NONE };
 
 /* A task's data (kui_task_start): the worker's alone until its message. */
 struct folder_job { char folder[VIDEO_PATH_MAX]; struct playlist list; };
-struct srt_job { char path[VIDEO_PATH_MAX]; char *data; size_t size; };
+/* An .srt read and parsed on a task (hostile input: off the UI thread),
+ * for the film open when it started (`film`): one opened meanwhile
+ * doesn't get it. */
+struct srt_job {
+    char path[VIDEO_PATH_MAX];
+    char film[VIDEO_PATH_MAX];
+    struct sub_list list;
+    bool latin1;
+    long cues;
+};
 
 static struct {
     struct settings  *prefs;
@@ -104,6 +114,7 @@ static struct {
     uint32_t          tick_ms;                      /* the tick timer's period */
     /* a chosen .srt, read by a task */
     struct srt_job    srt;
+    char              folder_failed[VIDEO_PATH_MAX];  /* the last that couldn't be listed */
     int               srt_task;
     /* remembered */
     struct recent     recent[RECENT_MAX];
@@ -553,6 +564,8 @@ static void read_folder(const char *path)
     p.playlist_at = -1;
     if (p.reading_task > 0)
         return;                         /* one at a time: the answer reads the newest */
+    if (strcmp(folder, p.folder_failed) == 0)
+        return;                         /* it couldn't be listed: not again and again */
     snprintf(p.reading.folder, sizeof p.reading.folder, "%s", folder);
     int id = kui_task_start(ui_s.kui, MSG_PLAYLIST_READ, folder_work, &p.reading);
     p.reading_task = id > 0 ? id : 0;
@@ -561,6 +574,10 @@ static void read_folder(const char *path)
 static void folder_read(const struct kui_msg *m)
 {
     p.reading_task = 0;
+    if (m->value < 0)
+        snprintf(p.folder_failed, sizeof p.folder_failed, "%s", p.reading.folder);
+    else
+        p.folder_failed[0] = '\0';
     if (m->value >= 0) {
         playlist_free(&p.playlist);
         p.playlist = p.reading.list;    /* it moves over: names and all */
@@ -835,6 +852,51 @@ static int home_folder(char *out, size_t size)
 /* The picture shown now, at the film's own size (its pixels' shape kept,
  * turned as shown), as a new BMP in ~/Pictures/Screenshots - never over a
  * file that is there. */
+
+/* A new .bmp at `path`, never over a file there (-EEXIST: that name is
+ * taken). Written whole and synced; on any error the half-written file is
+ * deleted, so no damaged picture stays under a good name. */
+static int save_new_bmp(const char *path, const struct gfx_surface *s)
+{
+    struct gfx_rect r = gfx_surface_rect(s);
+    size_t size = gfx_bmp_encoded_size(r.w, r.h, false);
+    if (size == 0)
+        return -EINVAL;
+    int err = 0;
+    uint8_t *data = memory_map(size, &err);
+    if (data == NULL)
+        return err < 0 ? err : -ENOMEM;
+    int64_t length = gfx_bmp_encode(s, r, false, data, size);
+    if (length < 0) {
+        memory_unmap(data);
+        return -EINVAL;
+    }
+    int handle = file_open(path, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+    if (handle < 0) {
+        memory_unmap(data);
+        return handle;
+    }
+    size_t done = 0;
+    while (err == 0 && done < (size_t)length) {
+        long n = file_write(handle, data + done, (size_t)length - done);
+        if (n < 0)
+            err = (int)n;
+        else if (n == 0)
+            err = -ENOSPC;
+        else
+            done += (size_t)n;
+    }
+    if (err == 0)
+        err = file_sync(handle);
+    int closed = handle_close(handle);
+    if (err == 0 && closed < 0)
+        err = closed;
+    if (err < 0)
+        (void)file_delete(path);
+    memory_unmap(data);
+    return err;
+}
+
 static void snapshot(void)
 {
     if (!p.loaded || p.cur.frame == NULL) {
@@ -870,31 +932,13 @@ static void snapshot(void)
     while (stem > 0 && ((unsigned char)film[stem] & 0xC0) == 0x80)
         stem--;
     char path[VIDEO_PATH_MAX];
-    struct file_info info;
-    for (int n = 1; n < 100; n++) {
-        if (n == 1)
-            snprintf(name, sizeof name, "%.*s %s.bmp", stem, film, at);
-        else
-            snprintf(name, sizeof name, "%.*s %s (%d).bmp", stem, film, at, n);
-        if ((size_t)snprintf(path, sizeof path, "%s/%s", folder, name) >= sizeof path) {
-            osd("The picture's name is too long.");
-            return;
-        }
-        if (file_stat(path, &info) < 0)
-            break;
-        path[0] = '\0';
-    }
-    if (!path[0]) {
-        osd("Too many pictures of this moment already.");
-        return;
-    }
     /* the film's own size, its shape kept */
     const AVFrame *f = p.cur.frame;
     AVRational sar = f->sample_aspect_ratio.num > 0 ? f->sample_aspect_ratio : p.engine.sar;
     int32_t w = f->width, h = f->height;
     if (sar.num > 0 && sar.den > 0 && sar.num != sar.den)
         w = (int32_t)lrint(w * av_q2d(sar));
-    if (w < 1 || h < 1 || w > 16384 || h > 16384) {
+    if (w < 1 || h < 1 || w > 16384 || h > 16384 || (int64_t)w * h > SNAPSHOT_PIXELS_MAX) {
         osd("This picture can't be saved (its size).");
         return;
     }
@@ -916,14 +960,33 @@ static void snapshot(void)
                 }
     }
     const struct gfx_surface *save = rotation != 0 ? &out : &flat;
-    if (err == 0)
-        err = gfx_image_save(path, save, gfx_surface_rect(save), false);
+    /* a new name each time: the first free one, taken by an exclusive
+     * create (never over another picture, whatever made it meanwhile) */
+    for (int n = 1; err == 0 || err == -EEXIST; n++) {
+        if (n == 100) {
+            err = -EEXIST;
+            break;
+        }
+        if (n == 1)
+            snprintf(name, sizeof name, "%.*s %s.bmp", stem, film, at);
+        else
+            snprintf(name, sizeof name, "%.*s %s (%d).bmp", stem, film, at, n);
+        if ((size_t)snprintf(path, sizeof path, "%s/%s", folder, name) >= sizeof path) {
+            err = -ENAMETOOLONG;
+            break;
+        }
+        err = save_new_bmp(path, save);
+        if (err != -EEXIST)
+            break;
+    }
     scaler_free(&sc);
     if (flat.pixels != NULL)
         gfx_surface_free(&flat);
     if (out.pixels != NULL)
         gfx_surface_free(&out);
-    if (err < 0)
+    if (err == -EEXIST)
+        osd("Too many pictures of this moment already.");
+    else if (err < 0)
         osd("The picture can't be saved: %s", error_name(-err));
     else
         osd("Saved: Pictures/Screenshots/%s", name);
@@ -982,8 +1045,8 @@ static void choose(int what)
     ui_s.choose_what = what;
 }
 
-/* The chosen .srt read whole (at most SRT_MAX; it is hostile input, and
- * subs.c parses it within its bounds). The task's data only. */
+/* The chosen .srt read whole (at most SRT_MAX) and parsed (subs.c, within
+ * its bounds). The task's data only. */
 static int64_t srt_work(void *data, const kui_task *task)
 {
     (void)task;
@@ -993,14 +1056,25 @@ static int64_t srt_work(void *data, const kui_task *task)
     int e = gfx_file_read_all(job->path, SRT_MAX, &bytes, &size);
     if (e < 0)
         return e;
-    job->data = malloc(size);
-    if (job->data != NULL)
-        memcpy(job->data, bytes, size);
+    job->cues = sub_parse_srt(&job->list, (const char *)bytes, size, &job->latin1);
     memory_unmap(bytes);
-    if (job->data == NULL)
-        return -ENOMEM;
-    job->size = size;
-    return 0;
+    return job->cues < 0 ? -ENOMEM : 0;
+}
+
+/* Read the .srt at `path` for the film open now. */
+static void srt_start(const char *path)
+{
+    if (!p.loaded || p.srt_task > 0)
+        return;
+    snprintf(p.srt.path, sizeof p.srt.path, "%s", path);
+    snprintf(p.srt.film, sizeof p.srt.film, "%s", p.path);
+    sub_list_clear(&p.srt.list);
+    p.srt.cues = 0;
+    int id = kui_task_start(ui_s.kui, MSG_SUBS_READ, srt_work, &p.srt);
+    if (id < 0)
+        osd("The subtitles can't be read now: %s", error_name(-id));
+    else
+        p.srt_task = id;
 }
 
 static void chosen(const struct kui_msg *m)
@@ -1025,14 +1099,7 @@ static void chosen(const struct kui_msg *m)
     memcpy(path, m->text, m->text_len);
     path[m->text_len] = '\0';
     if (what == CMD_OPEN_SUBTITLES) {
-        if (!p.loaded || p.srt_task > 0)
-            return;
-        snprintf(p.srt.path, sizeof p.srt.path, "%s", path);
-        int id = kui_task_start(ui_s.kui, MSG_SUBS_READ, srt_work, &p.srt);
-        if (id < 0)
-            osd("The subtitles can't be read now: %s", error_name(-id));
-        else
-            p.srt_task = id;
+        srt_start(path);
         return;
     }
     open_file(path);
@@ -1043,18 +1110,18 @@ static void subs_read(const struct kui_msg *m)
     p.srt_task = 0;
     if (m->value < 0) {
         osd("%s can't be read: %s", base_name(p.srt.path), error_name((int)-m->value));
-    } else if (p.loaded) {
-        bool latin1 = false;
-        long n = engine_load_srt(&p.engine, p.srt.data, p.srt.size, &latin1);
-        if (n < 0)
-            osd("%s has no subtitles in it.", base_name(p.srt.path));
-        else
-            osd("Subtitles: %s (%ld lines%s)", base_name(p.srt.path), n,
-                latin1 ? ", Latin-1" : "");
+    } else if (!p.loaded || strcmp(p.srt.film, p.path) != 0) {
+        /* another film was opened meanwhile: not its subtitles */
+    } else if (p.srt.cues <= 0) {
+        osd("%s has no subtitles in it.", base_name(p.srt.path));
+    } else {
+        long n = p.srt.cues;
+        bool latin1 = p.srt.latin1;
+        engine_set_srt(&p.engine, &p.srt.list, latin1);
+        osd("Subtitles: %s (%ld lines%s)", base_name(p.srt.path), n,
+            latin1 ? ", Latin-1" : "");
     }
-    free(p.srt.data);
-    p.srt.data = NULL;
-    p.srt.size = 0;
+    sub_list_clear(&p.srt.list);
 }
 
 static void typed_open(void)
@@ -1073,42 +1140,9 @@ static void typed_open(void)
 }
 
 /* "1:02:03", "62:03", "3723" or "90 s" (seconds): the time, or -1. */
-static double parse_time(const char *t)
-{
-    double parts[3] = { 0 };
-    int count = 0;
-    const char *c = t;
-    while (*c == ' ')
-        c++;
-    if (*c == '\0')
-        return -1;
-    while (*c) {
-        if (count == 3)
-            return -1;
-        char *end;
-        double v = strtod(c, &end);
-        if (end == c || !isfinite(v) || v < 0)
-            return -1;
-        parts[count++] = v;
-        c = end;
-        while (*c == ' ')
-            c++;
-        if (*c == ':')
-            c++;
-        else if (*c == 's' && c[1] == '\0')
-            c++;
-        else if (*c != '\0')
-            return -1;
-    }
-    double s = 0;
-    for (int i = 0; i < count; i++)
-        s = s * 60 + parts[i];
-    return s;
-}
-
 static void go_to(void)
 {
-    double t = parse_time(ui_s.goto_text);
+    double t = video_parse_time(ui_s.goto_text);
     if (t < 0) {
         snprintf(ui_s.goto_problem, sizeof ui_s.goto_problem, "Type a time, as 1:05:30 or 12:00.");
         return;
@@ -1135,7 +1169,12 @@ bool command_person_only(enum command c)
     case CMD_SETTINGS: case CMD_CLEAR_HISTORY:
         return true;
     default:
-        /* opening a recent file is opening one of the person's files */
+        /* opening a recent file is opening one of the person's files.
+         * Moving to another video in the folder the person opened (Next,
+         * Previous, the folder list, the next at the end) is an agent's
+         * too, and goes into Recent as any video played (owner, 23
+         * December 2026): the person chose that folder by opening a file
+         * in it; nothing outside it can be reached that way. */
         return (int)c >= CMD_RECENT_FIRST && (int)c < CMD_RECENT_FIRST + RECENT_MAX;
     }
 }
@@ -1714,7 +1753,7 @@ static void on_keys(const struct kui_msg *m)
     if (m->what == KUI_WHAT_KEY) {
         if (m->value == KUI_KEY_ESCAPE && m->last == 0) {
             if (ui_s.full_screen)
-                command_run(CMD_LEAVE_FULL_SCREEN, KUI_SOURCE_PERSON);
+                command_run(CMD_LEAVE_FULL_SCREEN, (enum kui_source)m->source);
             else if (ui_s.playlist_shown)
                 ui_s.playlist_shown = false;
         }
@@ -1809,8 +1848,7 @@ void player_end(void)
     save_settings();
     playlist_free(&p.playlist);
     playlist_free(&p.reading.list);
-    free(p.srt.data);
-    p.srt.data = NULL;
+    sub_list_clear(&p.srt.list);
     pictures_free();
     icons_free();
     ui_free();
@@ -1843,10 +1881,8 @@ static void dropped(const struct kui_msg *m)
             char path[VIDEO_PATH_MAX];
             snprintf(path, sizeof path, "%s", d->paths[0]);
             open_file(path);
-        } else if (srt && p.srt_task == 0) {
-            snprintf(p.srt.path, sizeof p.srt.path, "%s", d->paths[0]);
-            int id = kui_task_start(ui_s.kui, MSG_SUBS_READ, srt_work, &p.srt);
-            p.srt_task = id > 0 ? id : 0;
+        } else if (srt) {
+            srt_start(d->paths[0]);
         }
         break;
     default:

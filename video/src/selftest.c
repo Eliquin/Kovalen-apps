@@ -255,6 +255,13 @@ static void check_speed_playing(const char *dir)
 
 /* --------------------------------------------------------- 1. subtitles */
 
+static uint64_t now_ms_test(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
 static void check_subtitle_parsing(void)
 {
     struct sub_list l = { 0 };
@@ -285,6 +292,48 @@ static void check_subtitle_parsing(void)
     sub_list_clear(&l);
     CHECK(sub_parse_srt(&l, "nonsense\n\n", 10, NULL) == 0, "no cues");
     sub_list_clear(&l);
+    /* hours past six digits are no time (sscanf's %u was undefined past
+     * UINT_MAX); six digits are */
+    static const char huge[] = "1\n99999999999:00:00,000 --> 99999999999:00:01,000\nx\n\n"
+                               "2\n999999:00:00,000 --> 999999:00:01,000\ny\n";
+    CHECK(sub_parse_srt(&l, huge, sizeof huge - 1, NULL) == 1 && l.items[0].start == 999999 * 3600.0,
+          "an absurd hour refused, six digits taken");
+    sub_list_clear(&l);
+    /* a large .srt in reverse order: sorted once (it was a move per cue,
+     * O(n^2)), and the text at a time found by a binary search */
+    {
+        enum { CUES = 50000 };
+        char *big = malloc((size_t)CUES * 48);
+        size_t used = 0;
+        for (int i = CUES - 1; big != NULL && i >= 0; i--)
+            used += (size_t)snprintf(big + used, 48, "%d:%02d:%02d,000 --> %d:%02d:%02d,500\nc%d\n\n",
+                                     i / 3600, i / 60 % 60, i % 60, i / 3600, i / 60 % 60, i % 60, i);
+        uint64_t t0 = now_ms_test();
+        long n = big != NULL ? sub_parse_srt(&l, big, used, NULL) : -1;
+        uint64_t took = now_ms_test() - t0;
+        bool ordered = n == CUES;
+        for (size_t i = 1; ordered && i < l.count; i++)
+            ordered = l.items[i - 1].start < l.items[i].start;
+        CHECK(ordered && took < 5000, "50000 cues in reverse: sorted (%ld in %llu ms)", n,
+              (unsigned long long)took);
+        sub_list_text_at(&l, 40000.2, text, sizeof text);
+        CHECK(strcmp(text, "c40000") == 0, "the text at 40000.2 s: \"%s\"", text);
+        sub_list_clear(&l);
+        free(big);
+    }
+    /* outside text fit to show */
+    {
+        char t[64] = "A\001B\177 caf\xC3\xA9 \xC0\xAF \xED\xA0\x80 cut\xE2\x82";
+        video_text_fix(t, false);
+        CHECK(strcmp(t, "A B  caf\xC3\xA9 ?? ??? cut") == 0, "text fixed: \"%s\"", t);
+        CHECK(!sub_utf8_valid("\xF4\x90\x80\x80", 4) && !sub_utf8_valid("\xE0\x80\x80", 3) &&
+              sub_utf8_valid("\xF0\x9F\x8E\xAC", 4), "UTF-8: strict (RFC 3629)");
+    }
+    CHECK(video_parse_time("1:05:30") == 3930 && video_parse_time(" 90s") == 90 &&
+          video_parse_time("12:00") == 720, "typed times");
+    CHECK(video_parse_time("1e308:0") == -1 && video_parse_time("1:2:3:4") == -1 &&
+          video_parse_time("-5") == -1 && video_parse_time("nan") == -1 &&
+          video_parse_time("") == -1, "typed nonsense refused");
 
     sub_plain_text("0,0,Default,,0,0,0,,{\\i1}Hello{\\i0}, you\\Nthere\\hnow", true, text,
                    sizeof text);
