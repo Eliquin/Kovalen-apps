@@ -1,0 +1,34 @@
+# glowmoth - a small game in Rust in a Kovalen window, through winit and
+# softbuffer with Kovalen's back ends (Kovalen's docs/RUST.md section 8),
+# an installed app (glowmoth/glowmoth.mk).
+#
+# winit, softbuffer and raw-window-handle come from crates.io, unpacked
+# and patched by Kovalen's tools/fetch_rust_crates.sh (`make rust-sdk`
+# there: KOVALEN_RUST_CRATES), and kovalen-window is Kovalen's crate
+# (KOVALEN_RUST_WINDOW_CRATE). The patched crates name kovalen-window by
+# its place in the Kovalen checkout (../../../../user/rust/lib/...), so all
+# four are reached through one link to the checkout, build/kovalen-sdk
+# (glowmoth.mk makes it): the paths below hold for any checkout, and cargo
+# sees one kovalen-window, not two.
+# The rest of their dependencies are plain crates.io crates, pinned with
+# their SHA-256 in Cargo.lock and fetched by cargo.
+[package]
+name = "glowmoth"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+softbuffer = { version = "=0.4.8", default-features = false }
+kovalen-window = { path = "../build/kovalen-sdk/user/rust/lib/kovalen-window" }
+
+[patch.crates-io]
+winit = { path = "../build/kovalen-sdk/build/rust/crates/winit-0.30.13" }
+softbuffer = { path = "../build/kovalen-sdk/build/rust/crates/softbuffer-0.4.8" }
+raw-window-handle = { path = "../build/kovalen-sdk/build/rust/crates/raw-window-handle-0.6.2" }
+
+[profile.release]
+opt-level = 2
+debug = 1

@@ -7,6 +7,9 @@
 #   make test-video       the player's kernel test in QEMU on Kovalen,
 #                         with build/video.kapp installed the owner's way
 #   make snake            build/snake.kapp; make test-snake tests it the same way
+#   make glowmoth         build/glowmoth.kapp, a Rust game; make wordcraft:
+#                         build/wordcraft.kapp, WordCraft's command line
+#                         (both need Rust: Kovalen's docs/RUST.md section 10)
 #   make all              every app's .kapp
 #   make clean            build/
 #
@@ -24,7 +27,7 @@
 # =============================================================================
 KOVALEN ?= kovalen
 KOVALEN := $(abspath $(KOVALEN))
-APPS    := video tcc snake invaders tetris breakout kovi chomp lightsout g2048 tankfort rally chess kovalenchess
+APPS    := video tcc glowmoth wordcraft snake invaders tetris breakout kovi chomp lightsout g2048 tankfort rally chess kovalenchess
 BUILD   := build
 HERE    := $(abspath .)
 
