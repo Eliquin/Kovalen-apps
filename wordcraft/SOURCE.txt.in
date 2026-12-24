@@ -1,0 +1,45 @@
+WordCraft's command line in this app: its licences and where its source is
+==========================================================================
+
+The program in this app, "wordcraft-cli", is the command line of WordCraft
+(https://github.com/storytold/wordcraft) by the WordCraft contributors,
+under MIT OR Apache-2.0 (taken here under MIT; both texts are next to this
+file: WordCraft-LICENSE-MIT.txt, WordCraft-LICENSE-APACHE.txt, with its
+NOTICE and ATTRIBUTION). It links about 340 Rust crates: each one, its
+licence, its authors and the licence texts its source carries are in
+crates.txt; crates-list.txt lists them one a line.
+
+THE EXACT SOURCE
+  WordCraft's repository at commit
+      @WORDCRAFT_COMMIT@
+  as GitHub's source archive of that commit, SHA-256
+      @WORDCRAFT_SHA256@
+  (wordcraft/fetch_wordcraft.sh in the Kovalen-apps repository fetches
+  and checks it). The crates are the ones its Cargo.lock names, each
+  crates.io crate checked against the SHA-256 there, each git crate at the
+  full commit named there.
+
+BUILT UNCHANGED
+  No file of WordCraft or of any crate is changed. It is built by cargo
+  with Rust's x86_64-unknown-linux-musl target, linked against Kovalen's
+  musl (@MUSL_VERSION@, MIT; its notice in musl.txt) through Kovalen's
+  kovalen-cargo, with one link option of its own (an 8 MiB main stack).
+  wordcraft/wordcraft.mk in the Kovalen-apps repository gives every step,
+  with Kovalen at commit
+      @KOVALEN_COMMIT@
+  That repository holds everything needed to build this app again.
+  Rust's standard library and LLVM's libunwind are linked in too: their
+  notices are rust-std.txt and libunwind.txt.
+
+option-ext (MPL-2.0)
+  The crate option-ext 0.2.0 (crates.io, SHA-256
+      @OPTION_EXT_SHA256@
+  ) is under the Mozilla Public License 2.0: its text is in crates.txt.
+  It is linked unchanged, and its source - every file of the crate as
+  published - is in the folder option-ext-0.2.0/ next to this file.
+
+FONTS
+  The 19 fonts WordCraft embeds in the program are Source Sans 3 and
+  Source Serif 4 (Adobe), Inter and JetBrains Mono, all under the SIL
+  Open Font License 1.1: fonts/OFL-*.txt. The fonts may be bundled with
+  software; they may not be sold by themselves.

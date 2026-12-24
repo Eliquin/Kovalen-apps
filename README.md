@@ -13,6 +13,8 @@ drag-and-drop find it exactly as they find a system program.
 |----------|--------------|------------|
 | `video/` | Video Player | Films and series (MKV, MP4, AVI, WebM...) on Kovalen UI (kui 1.2): floating controls that hide while it plays, chapters, sound and subtitle tracks and their delays, .srt files, speed 0.5x-2.0x with the pitch kept, A-B repeat, a picture at a time, the folder's videos (next one played at the end), fit/fill/shape/turn, snapshots, going on where you stopped, recent videos; local only (no network, no account); agents control playback and may move within the folder the person opened, while opening other files, snapshots, full screen, settings and history stay the person's; built on FFmpeg and dav1d |
 | `tcc/` | Tiny C Compiler | TinyCC with musl: compiles C programs on Kovalen itself (`tcc hello.c -o hello` in the Terminal); fetched at a fixed commit and built unchanged with Kovalen's musl, no TinyCC source in this repository |
+| `glowmoth/` | Glowmoth | An original game in Rust, in a window: fly the moth through the lanterns before they burn out and keep away from the shades; arrows or WASD or the pointer, Enter starts, Space pauses. A plain winit + softbuffer program with Kovalen's back ends, built with Kovalen's Rust tools (its docs/RUST.md sections 8 and 10) |
+| `wordcraft/` | WordCraft (command line) | `wordcraft-cli`, the command line of [WordCraft](https://github.com/storytold/wordcraft) (MIT OR Apache-2.0): converts Word files to PDF, PNG and text and says what a document holds, in the Terminal (`wordcraft-cli convert file.docx file.pdf`); fetched at a fixed commit by SHA-256 and built unchanged with Kovalen's Rust tools, no WordCraft source in this repository; 74 MB installed |
 | `snake/` | Snake        | The snake game in the Terminal: arrows or WASD to steer, P to pause, Q to quit |
 | `invaders/` | Space Invaders | Shoot the descending aliens in the Terminal: arrows or A/D to move, Space to fire, P to pause, Q to quit |
 | `tetris/` | Tetris | Falling blocks in the Terminal: arrows or WASD to move, Up/W to rotate, Space to drop, P to pause, Q to quit |
@@ -52,6 +54,13 @@ The Kovalen checkout needs what its own README asks for (`limine/`,
 `shim/`, and `external/` for the sources it fetches with checksums).
 Kovalen's `docs/APPS-SDK.md` describes the SDK.
 
+The Rust apps (`glowmoth`, `wordcraft`) also need Rust from rustup with
+the musl target (`rustup target add x86_64-unknown-linux-musl`; Kovalen's
+`docs/RUST.md`). Their crates come from crates.io (and, for WordCraft,
+github.com) with the checksums of their `Cargo.lock`. `make wordcraft`
+fetches about 100 MB of crates the first time and takes about 17 minutes
+on 4 processors; its build folder needs about 3 GB.
+
 ## Testing
 
 ```bash
@@ -85,6 +94,11 @@ a branch of its own (`video/...`) and is merged back when its test passes.
 ## Licences
 
 The apps are MIT licensed. Each package carries the notices of what it is
-linked with in its `licenses/` folder. The Video Player's
+linked with in its `licenses/` folder. A Rust app's `licenses/crates.txt`
+lists every crate it links with its licence texts (Kovalen's licence
+check makes it at each build; a licence outside the permissive list stops
+the build). WordCraft's `licenses/SOURCE.txt` says where its exact source
+is; it links one MPL-2.0 crate, `option-ext` (accepted by the owner,
+Kovalen's PLAN.md K620), whose source is in the package. The Video Player's
 `licenses/SOURCE.txt` says where the exact FFmpeg and dav1d sources are,
 and how to relink the player with a changed FFmpeg (LGPL 2.1).
