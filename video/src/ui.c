@@ -7,17 +7,25 @@
  *   │                                                │ In this    │  (in Kovalen
  *   │               the picture                      │ folder     │  Look, in the
  *   │                                                │  Ep. 1     │  panel; none in
- *   │   ╭──────────────────────────────────────╮     │ ▸Ep. 2     │  full screen)
- *   │   │ 12:03 ━━━━━━━━━━●────────────  45:00 │     │  Ep. 3     │
- *   │   │ ▶ ⏮ ⏭  🔊 ━━━   Name.mkv    CC ♪ ☰ ⋯ ⛶│     │            │
- *   │   ╰──────────────────────────────────────╯     │            │
- *   └────────────────────────────────────────────────┴────────────┘
+ *   │                                                │ ▸Ep. 2     │  full screen)
+ *   ├──────────────────────────────────────────────────────────────┤
+ *   │ ━━━━━━━━━|━━━━━━●──────|─────[A-B]────|──────────────────── │  the bar,
+ *   │ 📂 ■ ⏮ (⏸) ⏭  38:12 / 1:52:40  [1080p][H.264][AAC 5.1]      │  docked
+ *   │                       📷 ⟲ CC ♪ ☰ ⋯ ⛶  🔊 ━━━━ 70%          │
+ *   └──────────────────────────────────────────────────────────────┘
  *
- * The controls float over the picture, a card that hides itself while a
- * film plays and the pointer rests (player.c decides when); the
- * subtitles move up above it while it shows. With nothing open the
- * window shows the start page: Open, and the recent videos with how far
- * they were watched.
+ * The bar is docked under the picture, across the whole window, and
+ * never covers the film (the owner's choice of 27 December 2026, the
+ * layout of KMPlayer's lower bar in Kovalen's look): the seek line on top
+ * with the chapters and the A-B part marked on it, then the transport and
+ * the time on the left, what plays as small tags in the middle, and the
+ * tools and the volume on the right. In full screen the same bar is a
+ * card over the picture that hides itself while a film plays and the
+ * pointer rests (player.c decides when); the subtitles move up above it
+ * while it shows. A narrow window drops the tags first, then the less
+ * used tools (their commands stay in the menus and on their keys). With
+ * nothing open the window shows the start page: Open, and the recent
+ * videos with how far they were watched.
  *
  * Every command is also a hidden KUI_COMMAND element, so its key works
  * wherever the keyboard is and an agent finds it in the meaning tree by
@@ -34,14 +42,20 @@
 #include "gfx/system.h"
 
 #define ELLIPSIS     "\xE2\x80\xA6"
-#define BAR_MAX_W    960                /* points: the controls' card at most */
-#define BAR_MARGIN   12
-#define BAR_PAD      10
-#define BAR_ROW1     26                 /* the times and the seek bar        */
-#define BAR_ROW2     40                 /* the buttons                       */
-#define BAR_GAP      2
-#define BUTTON       36                 /* an icon button                    */
-#define ICON_PT      20                 /* its icon                          */
+#define BAR_MAX_W    1100               /* points: the full screen card at most */
+#define BAR_MARGIN   12                 /* the card's room round it           */
+#define BAR_PAD      8                  /* inside the bar                     */
+#define BAR_LINE     22                 /* the seek line (the slider's height) */
+#define BAR_ROW      46                 /* the buttons                        */
+#define BUTTON       34                 /* an icon button                     */
+#define PLAY_BUTTON  40                 /* the round play button              */
+#define TICK_W       2                  /* a chapter's mark on the seek line  */
+#define TICK_H       12
+/* What a narrower bar gives up, in this order (points of bar): */
+#define EXTRAS_FROM  1040               /* Open, Save this picture, Repeat    */
+#define TAGS_FROM    860                /* the tags                           */
+#define TOOLS_FROM   640                /* the Equaliser; a shorter volume    */
+#define ICON_PT      20                 /* its icon (kui fits it in 16 points)  */
 #define PANEL_W      300                /* the folder's videos               */
 #define DIALOG_W     460
 #define CHAPTERS_SHOWN 30               /* in the menu; Ctrl+arrows reach all */
@@ -72,19 +86,23 @@ kui_id ui_picture_id(void)
     return kui_child_id(stage_id(), kui_key("picture"));
 }
 
+/* The bar: docked under the main row in a window, a card on the stage
+ * in full screen (the same children either way). */
 static kui_id bar_id(void)
 {
-    return kui_child_id(kui_child_id(stage_id(), kui_key("bar-room")), kui_key("bar"));
+    kui_id room = ui_s.full_screen ? kui_child_id(stage_id(), kui_key("bar-room"))
+                                   : kui_child_id(page_id(), kui_key("bar-room"));
+    return kui_child_id(room, kui_key("bar"));
 }
 
 kui_id ui_seek_id(void)
 {
-    return kui_child_id(kui_child_id(bar_id(), kui_key("row1")), kui_key("seek"));
+    return kui_child_id(kui_child_id(bar_id(), kui_key("line")), kui_key("seek"));
 }
 
 static kui_id bar_button_id(const char *name)
 {
-    return kui_child_id(kui_child_id(bar_id(), kui_key("row2")), kui_key(name));
+    return kui_child_id(kui_child_id(bar_id(), kui_key("row")), kui_key(name));
 }
 
 kui_id ui_volume_id(void)
@@ -124,9 +142,29 @@ kui_id ui_dialog_child_id(const char *key)
     return kui_child_id(ui_dialog_id(), kui_key(key));
 }
 
+/* The equaliser dialog's controls: a band's slider (EQ_BANDS: the
+ * preamp), a preset's radio, the switch. */
+kui_id ui_eq_slider_id(int band)
+{
+    return kui_child_id(kui_child_id(ui_dialog_child_id("rows"), kui_key_n("band", (uint64_t)band)),
+                        kui_key("slider"));
+}
+
+kui_id ui_eq_preset_id(int preset)
+{
+    return kui_child_id(kui_child_id(ui_dialog_child_id("rows"),
+                                     kui_key_n("presets", (uint64_t)(preset / 4))),
+                        kui_key_n("preset", (uint64_t)preset));
+}
+
+kui_id ui_eq_switch_id(void)
+{
+    return kui_child_id(ui_dialog_child_id("rows"), kui_key("on"));
+}
+
 int32_t ui_controls_height(uint32_t scale)
 {
-    return kui_scaled(BAR_MARGIN + 2 * BAR_PAD + BAR_ROW1 + BAR_GAP + BAR_ROW2, scale);
+    return kui_scaled(BAR_MARGIN + 2 * BAR_PAD + BAR_LINE + BAR_ROW, scale);
 }
 
 /* --------------------------------------------------------------- menus */
@@ -181,6 +219,8 @@ static const struct menu_item audio_items[] = {
     { "Sound earlier", "-", CMD_AUDIO_EARLIER },
     { "Sound later", "+", CMD_AUDIO_LATER },
     { "Sound in step", NULL, CMD_AUDIO_DELAY_RESET },
+    { NULL, NULL, 0 },
+    { "Equaliser" ELLIPSIS, NULL, CMD_EQUALIZER },
 };
 static const struct menu_item subtitle_items[] = {
     { "Off", NULL, CMD_SUBTITLES_OFF },
@@ -214,7 +254,7 @@ static const struct menu_item video_items[] = {
 };
 static const struct menu_item view_items[] = {
     { "Videos in this folder", "Ctrl+L", CMD_PLAYLIST },
-    { "Always show the controls", NULL, CMD_ALWAYS_CONTROLS },
+    { "Always show the controls in full screen", NULL, CMD_ALWAYS_CONTROLS },
     { NULL, NULL, 0 },
     { "Forget recent videos" ELLIPSIS, NULL, CMD_CLEAR_HISTORY },
     { "Settings" ELLIPSIS, NULL, CMD_SETTINGS },
@@ -373,7 +413,7 @@ static void menu(kui_ui *ui)
             item(ui, "Turn right", "Ctrl+T", CMD_ROTATE_RIGHT);
             kui_menu_separator(ui);
             item(ui, "Videos in this folder", "Ctrl+L", CMD_PLAYLIST);
-            item(ui, "Always show the controls", NULL, CMD_ALWAYS_CONTROLS);
+            item(ui, "Always show the controls in full screen", NULL, CMD_ALWAYS_CONTROLS);
             item(ui, "Properties", "Ctrl+I", CMD_PROPERTIES);
             item(ui, "Settings" ELLIPSIS, NULL, CMD_SETTINGS);
             item(ui, "Keyboard shortcuts", "F1", CMD_SHORTCUTS);
@@ -422,6 +462,7 @@ static void commands(kui_ui *ui)
         { "Turn left",        KUI_MOD_CTRL | KUI_MOD_SHIFT, 't',               CMD_ROTATE_LEFT },
         /* by name only (agents; the letters are typed keys) */
         { "Mute",             0, 0, CMD_MUTE },
+        { "Equaliser",        0, 0, CMD_EQUALIZER },
         { "Next audio track", 0, 0, CMD_NEXT_AUDIO },
         { "Next subtitles",   0, 0, CMD_NEXT_SUBTITLES },
         { "Subtitles off",    0, 0, CMD_SUBTITLES_OFF },
@@ -466,11 +507,189 @@ static void command_button(kui_ui *ui, const char *key, enum icon icon, const ch
     icon_button(ui, key, icon, name, tip, MSG_COMMAND, (int32_t)c, command_flags(c));
 }
 
-static void controls(kui_ui *ui)
+/* --- the seek line's marks: drawn under the slider, whose own track is
+ * clear (the template takes the track's colour from the slider's
+ * .background), so the fill and the knob go over them. Chapters stand out
+ * above and below the track, so they show on the played part too. */
+
+struct seek_marks {
+    float chapter[VIDEO_CHAPTERS_MAX];  /* where each starts: 0 .. 1          */
+    int   chapters;
+    float a, b;                         /* the A-B part: < 0 not set          */
+};
+
+static struct seek_marks marks;
+
+static void paint_marks(void *user, struct gfx_surface *s, struct gfx_rect r,
+                        const struct kui_theme *theme, uint32_t scale)
+{
+    (void)user;
+    /* the slider's track: 9 points in from each end, 6 high, centred */
+    int32_t inset = kui_scaled(9, scale), th = kui_scaled(6, scale);
+    struct gfx_rect track = { r.x + inset, r.y + (r.h - th) / 2, r.w - 2 * inset, th };
+    if (track.w <= 0 || track.h <= 0)
+        return;
+    gfx_fill_round_rect(s, track, th / 2, kui_theme_color(theme, KUI_C_SLIDER_TRACK));
+    uint32_t warn = kui_theme_color(theme, KUI_C_WARNING);
+    if (marks.a >= 0) {
+        int32_t x0 = track.x + (int32_t)(marks.a * (float)track.w);
+        int32_t x1 = marks.b >= 0 ? track.x + (int32_t)(marks.b * (float)track.w)
+                                  : x0 + kui_scaled(2, scale);   /* A alone: a line */
+        int32_t grow = kui_scaled(2, scale);
+        struct gfx_rect ab = { x0, track.y - grow, x1 - x0 > 0 ? x1 - x0 : 1,
+                               track.h + 2 * grow };
+        gfx_fill_round_rect(s, ab, kui_scaled(2, scale), gfx_with_alpha(warn, 0x50));
+        gfx_draw_round_rect(s, ab, kui_scaled(2, scale), 1, warn);
+    }
+    int32_t tw = kui_scaled(TICK_W, scale), tall = kui_scaled(TICK_H, scale);
+    uint32_t tick = kui_theme_color(theme, KUI_C_TEXT_3);
+    for (int i = 0; i < marks.chapters; i++) {
+        struct gfx_rect t = { track.x + (int32_t)(marks.chapter[i] * (float)track.w) - tw / 2,
+                              r.y + (r.h - tall) / 2, tw > 0 ? tw : 1, tall };
+        gfx_fill_rect(s, t, tick);
+    }
+}
+
+static struct kui_painter marks_painter = { .paint = paint_marks };
+
+/* The marks for the open file; the painter's version changes with them. */
+static void marks_update(struct engine *e, double length)
+{
+    struct seek_marks m = { .chapters = 0, .a = -1, .b = -1 };
+    if (e != NULL && length > 0) {
+        for (int i = 0; i < e->chapter_count && i < VIDEO_CHAPTERS_MAX; i++) {
+            double at = e->chapters[i].start / length;
+            if (at > 0.002 && at < 0.998)           /* not the very start or end */
+                m.chapter[m.chapters++] = (float)at;
+        }
+        double a, b;
+        if (player_ab(&a, &b)) {
+            m.a = (float)(a / length);
+            m.b = (float)(b / length);
+        } else if (player_ab_a() >= 0) {
+            m.a = (float)(player_ab_a() / length);
+        }
+        if (m.a > 1) m.a = 1;
+        if (m.b > 1) m.b = 1;
+    }
+    if (memcmp(&m, &marks, sizeof m) != 0 || marks_painter.version == 0) {
+        marks = m;
+        marks_painter.version++;
+    }
+}
+
+/* --- what plays, as tags: the picture's height, the codecs, the sound's
+ * channels; the A-B part and the speed while they are on. */
+
+static const char *codec_name(const char *ffmpeg, char *out, size_t size)
+{
+    static const struct { const char *from, *to; } names[] = {
+        { "h264", "H.264" }, { "hevc", "HEVC" }, { "av1", "AV1" }, { "vp9", "VP9" },
+        { "vp8", "VP8" }, { "mpeg4", "MPEG-4" }, { "mpeg2video", "MPEG-2" },
+        { "mpeg1video", "MPEG-1" }, { "theora", "Theora" }, { "aac", "AAC" },
+        { "mp3", "MP3" }, { "mp3float", "MP3" }, { "opus", "Opus" }, { "vorbis", "Vorbis" },
+        { "flac", "FLAC" }, { "ac3", "AC-3" }, { "eac3", "E-AC-3" }, { "dts", "DTS" },
+        { "truehd", "TrueHD" }, { "alac", "ALAC" },
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (strcmp(ffmpeg, names[i].from) == 0)
+            return names[i].to;
+    /* another: its FFmpeg name in capitals ("pcm_s16le" -> "PCM_S16LE") */
+    size_t n = 0;
+    for (; ffmpeg[n] != '\0' && n + 1 < size; n++)
+        out[n] = ffmpeg[n] >= 'a' && ffmpeg[n] <= 'z' ? (char)(ffmpeg[n] - 32) : ffmpeg[n];
+    out[n] = '\0';
+    return out;
+}
+
+static void tag(kui_ui *ui, const char *key, const char *text, const char *name, bool on)
+{
+    kui_row(ui, KUI_KEY(key), .pad = { .left = 7, .right = 7, .top = 2, .bottom = 2 },
+            .radius = 4, .align_y = KUI_CENTER, .name = name,
+            .background = KUI_TOKEN(on ? KUI_C_ROW_SELECTED : KUI_C_BOX),
+            .border = KUI_TOKEN(KUI_C_BOX_EDGE)) {
+        kui_text(ui, text, KUI_KEY("text"), .font = KUI_FONT(KUI_F_CAPTION),
+                 .color = KUI_TOKEN(on ? KUI_C_TEXT : KUI_C_TEXT_2));
+    }
+}
+
+static void tags(kui_ui *ui, struct engine *e)
+{
+    char text[48], name[96], codec[32];
+    if (e == NULL)
+        return;
+    if (e->vdec != NULL && e->height > 0) {
+        snprintf(text, sizeof text, e->height >= 2160 ? "4K" : "%dp", e->height);
+        snprintf(name, sizeof name, "Picture, %d by %d", e->width, e->height);
+        tag(ui, "size", text, name, false);
+    }
+    if (e->vdec != NULL && e->video_codec[0]) {
+        const char *c = codec_name(e->video_codec, codec, sizeof codec);
+        snprintf(name, sizeof name, "Video, %s", c);
+        tag(ui, "video", c, name, false);
+    }
+    if (e->audio_codec[0]) {
+        const char *c = codec_name(e->audio_codec, codec, sizeof codec);
+        int ch = e->audio_channels;
+        const char *layout = ch == 1 ? " mono" : ch == 2 ? " 2.0" : ch == 6 ? " 5.1"
+                           : ch == 8 ? " 7.1" : "";
+        if (layout[0] == '\0' && ch > 0)
+            snprintf(text, sizeof text, "%s %dch", c, ch);
+        else
+            snprintf(text, sizeof text, "%s%s", c, layout);
+        snprintf(name, sizeof name, "Sound, %s", text);
+        tag(ui, "audio", text, name, false);
+    }
+    double a, b;
+    if (player_ab(&a, &b))
+        tag(ui, "ab", "A-B", "Repeating a part (L: stop)", true);
+    else if (player_ab_a() >= 0)
+        tag(ui, "ab", "A-", "Part starts here (L: its end)", true);
+    int speed = player_speed_tenths();
+    if (speed != 10) {
+        snprintf(text, sizeof text, "%d.%d\xC3\x97", speed / 10, speed % 10);
+        snprintf(name, sizeof name, "Speed, %d.%d times", speed / 10, speed % 10);
+        tag(ui, "speed", text, name, true);
+    }
+}
+
+/* The round play button: the accent's face, the window's main action. */
+static const struct kui_setter play_face[] = {
+    KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_C_ACCENT),
+    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_ACCENT_HOVER),
+    KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_ACCENT_PRESSED),
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_ON_ACCENT),
+};
+/* A tool that is on (Repeat): a face that stays. */
+static const struct kui_setter tool_on[] = {
+    KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_C_ROW_SELECTED),
+};
+
+static void bar_separator(kui_ui *ui, const char *key)
+{
+    kui_row(ui, KUI_KEY(key), .pad = { .left = 6, .right = 6 }, .align_y = KUI_CENTER)
+        kui_box(ui, KUI_KEY("line"), .width = KUI_FIXED(1), .height = KUI_FIXED(22),
+                .background = KUI_TOKEN(KUI_C_SEPARATOR));
+}
+
+/* The bar's width in points, for what fits: the window's in it, the
+ * card's (at most BAR_MAX_W) in full screen. */
+static int32_t bar_width(kui_ui *ui)
+{
+    uint32_t scale = kui_scale(ui);
+    int32_t w = scale > 0 ? (int32_t)((int64_t)ui_s.picture_w * 100 / scale) : 0;
+    if (ui_s.full_screen)
+        return w - 2 * BAR_MARGIN < BAR_MAX_W ? w - 2 * BAR_MARGIN : BAR_MAX_W;
+    if (ui_s.playlist_shown)
+        w += PANEL_W;
+    return w;
+}
+
+static void bar_body(kui_ui *ui)
 {
     double at = player_position(), length = player_duration();
     bool hours = length >= 3600;
-    char now[24], total[24], name[160];
+    char now[24], total[24], name[240];
     format_time(at, hours, now, sizeof now);
     if (length > 0)
         format_time(length, hours, total, sizeof total);
@@ -480,82 +699,144 @@ static void controls(kui_ui *ui)
     int32_t value = (int32_t)(at * 10);
     if (value > tenths)
         value = tenths;
-    snprintf(name, sizeof name, "Position, %s of %s", now, total);
+    struct engine *e = player_engine();
+    int chapter = e != NULL ? engine_chapter_at(e, at) : -1;
+    if (chapter >= 0)
+        snprintf(name, sizeof name, "Position, %s of %s, %s", now, total,
+                 e->chapters[chapter].title);
+    else
+        snprintf(name, sizeof name, "Position, %s of %s", now, total);
     bool playing = player_playing();
     unsigned volume = player_volume();
     bool muted = player_muted() || volume == 0;
-    struct engine *e = player_engine();
-    double a, b;
-    bool ab = player_ab(&a, &b);
+    int32_t width = bar_width(ui);
+    bool show_extras = width >= EXTRAS_FROM, show_tags = width >= TAGS_FROM,
+         show_tools = width >= TOOLS_FROM;
+    marks_update(e, length);
+
+    kui_stack(ui, KUI_KEY("line"), .width = KUI_GROW, .height = KUI_FIXED(BAR_LINE)) {
+        kui_custom(ui, KUI_KEY("marks"), .width = KUI_GROW, .height = KUI_GROW,
+                   .painter = &marks_painter);
+        kui_slider(ui, KUI_KEY("seek"), .width = KUI_GROW, .min = 0, .max = tenths,
+                   .value = value, .step = 50, .msg = MSG_SEEK, .name = name,
+                   .background = KUI_ARGB(0x00000000),   /* the marks show the track */
+                   .flags = length > 0 ? 0 : KUI_DISABLED);
+    }
+    kui_row(ui, KUI_KEY("row"), .width = KUI_GROW, .height = KUI_FIXED(BAR_ROW), .gap = 2,
+            .align_y = KUI_CENTER) {
+        if (show_extras) {
+            command_button(ui, "open", ICON_OPEN, "Open", "Open (Ctrl+O)", CMD_OPEN);
+            bar_separator(ui, "sep-open");
+        }
+        command_button(ui, "stop", ICON_STOP, "Stop", "Stop", CMD_STOP);
+        command_button(ui, "previous", ICON_PREVIOUS, "Previous video",
+                       "Previous video (Page Up)", CMD_PREVIOUS_VIDEO);
+        kui_box(ui, KUI_KEY("play-room"), .width = KUI_FIXED(4));
+        kui_button(ui, "", .key = kui_key("play"), .variant = KUI_BUTTON_ICON,
+                   .name = playing ? "Pause" : "Play",
+                   .tooltip = playing ? "Pause (Space)" : "Play (Space)",
+                   .msg = MSG_COMMAND, .value = (int32_t)CMD_PLAY_PAUSE,
+                   .flags = command_flags(CMD_PLAY_PAUSE),
+                   .width = KUI_FIXED(PLAY_BUTTON), .height = KUI_FIXED(PLAY_BUTTON),
+                   .radius = PLAY_BUTTON / 2,
+                   .setters = play_face, .setter_count = sizeof play_face / sizeof play_face[0],
+                   .image = icon_picture(playing ? ICON_PAUSE : ICON_PLAY,
+                                         kui_scaled(ICON_PT, kui_scale(ui))),
+                   .image_version = icons_version() << 8 |
+                                    (uint64_t)(playing ? ICON_PAUSE : ICON_PLAY));
+        kui_box(ui, KUI_KEY("play-room2"), .width = KUI_FIXED(4));
+        command_button(ui, "next", ICON_NEXT, "Next video", "Next video (Page Down)",
+                       CMD_NEXT_VIDEO);
+        bar_separator(ui, "sep-time");
+        char time_name[64];
+        snprintf(time_name, sizeof time_name, "%s of %s", now, total);
+        kui_row(ui, KUI_KEY("time"), .align_y = KUI_CENTER, .name = time_name) {
+            kui_text(ui, now, KUI_KEY("now"), .font = KUI_FONT(KUI_F_MONO),
+                     .min_width = hours ? 62 : 44, .text_align = KUI_END);
+            kui_text(ui, " / ", KUI_KEY("slash"), .font = KUI_FONT(KUI_F_MONO),
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+            kui_text(ui, total, KUI_KEY("total"), .font = KUI_FONT(KUI_F_MONO),
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+        }
+        kui_row(ui, KUI_KEY("tags"), .width = KUI_GROW, .gap = 6, .align_x = KUI_CENTER,
+                .align_y = KUI_CENTER, .flags = KUI_CLIP, .pad = { .left = 10, .right = 10 }) {
+            if (show_tags)
+                tags(ui, e);
+        }
+        if (show_extras) {
+            command_button(ui, "snapshot", ICON_SNAPSHOT, "Save this picture",
+                           "Save this picture (Ctrl+Shift+S)", CMD_SNAPSHOT);
+            bool repeat = command_checked(CMD_REPEAT);
+            kui_button(ui, "", .key = kui_key("repeat"), .variant = KUI_BUTTON_ICON,
+                       .name = repeat ? "Repeat this video, on" : "Repeat this video, off",
+                       .tooltip = "Repeat this video (Ctrl+R)", .msg = MSG_COMMAND,
+                       .value = (int32_t)CMD_REPEAT, .flags = command_flags(CMD_REPEAT),
+                       .width = KUI_FIXED(BUTTON), .height = KUI_FIXED(BUTTON), .radius = 6,
+                       .setters = repeat ? tool_on : NULL, .setter_count = repeat ? 1 : 0,
+                       .image = icon_picture(ICON_REPEAT, kui_scaled(ICON_PT, kui_scale(ui))),
+                       .image_version = icons_version() << 8 | (uint64_t)ICON_REPEAT);
+        }
+        icon_button(ui, "subtitles", ICON_SUBTITLES, "Subtitles", "Subtitles (S)",
+                    MSG_MENU_POPUP, MENU_SUBTITLES, 0);
+        icon_button(ui, "audio", ICON_AUDIO, "Sound and tracks", "Sound and tracks",
+                    MSG_MENU_POPUP, MENU_AUDIO, 0);
+        if (show_tools) {
+            const struct eq_settings *eq = player_eq();
+            kui_button(ui, "", .key = kui_key("equalizer"), .variant = KUI_BUTTON_ICON,
+                       .name = eq->on ? "Equaliser, on" : "Equaliser, off",
+                       .tooltip = "Equaliser", .msg = MSG_COMMAND,
+                       .value = (int32_t)CMD_EQUALIZER, .flags = command_flags(CMD_EQUALIZER),
+                       .width = KUI_FIXED(BUTTON), .height = KUI_FIXED(BUTTON), .radius = 6,
+                       .setters = eq->on ? tool_on : NULL, .setter_count = eq->on ? 1 : 0,
+                       .image = icon_picture(ICON_EQUALIZER, kui_scaled(ICON_PT, kui_scale(ui))),
+                       .image_version = icons_version() << 8 | (uint64_t)ICON_EQUALIZER);
+        }
+        command_button(ui, "playlist", ICON_PLAYLIST, "Videos in this folder",
+                       "Videos in this folder (Ctrl+L)", CMD_PLAYLIST);
+        icon_button(ui, "more", ICON_MORE, "More", "More", MSG_MENU_POPUP, MENU_MORE, 0);
+        command_button(ui, "full", ui_s.full_screen ? ICON_WINDOWED : ICON_FULL_SCREEN,
+                       ui_s.full_screen ? "Leave full screen" : "Full screen",
+                       ui_s.full_screen ? "Leave full screen (F11, Esc)" : "Full screen (F11)",
+                       ui_s.full_screen ? CMD_LEAVE_FULL_SCREEN : CMD_FULL_SCREEN);
+        bar_separator(ui, "sep-volume");
+        command_button(ui, "mute", muted ? ICON_MUTED : volume < 50 ? ICON_VOLUME_LOW
+                                                                    : ICON_VOLUME,
+                       muted ? "Sound on" : "Mute", muted ? "Sound on (M)" : "Mute (M)",
+                       CMD_MUTE);
+        char vol[32], pct[8];
+        snprintf(vol, sizeof vol, "Volume, %u per cent", volume);
+        snprintf(pct, sizeof pct, "%u%%", volume);
+        kui_slider(ui, KUI_KEY("volume"), .width = KUI_FIXED(show_tools ? 96 : 72), .min = 0,
+                   .max = 100, .value = (int32_t)volume, .step = 5, .msg = MSG_VOLUME,
+                   .name = vol);
+        kui_text(ui, pct, KUI_KEY("percent"), .font = KUI_FONT(KUI_F_CAPTION),
+                 .min_width = 34, .text_align = KUI_END, .color = KUI_TOKEN(KUI_C_TEXT_2));
+    }
+}
+
+/* The bar docked under the main row (a window). */
+static void controls_docked(kui_ui *ui)
+{
+    kui_column(ui, KUI_KEY("bar-room"), .width = KUI_GROW) {
+        kui_column(ui, KUI_KEY("bar"), .width = KUI_GROW, .name = "Controls",
+                   .pad = { .left = BAR_PAD + 4, .right = BAR_PAD + 4, .top = BAR_PAD - 2,
+                            .bottom = 2 },
+                   .background = KUI_TOKEN(KUI_C_TOOLBAR),
+                   .border = KUI_TOKEN(KUI_C_TOOLBAR_LINE))
+            bar_body(ui);
+    }
+}
+
+/* The same bar as a card over the picture (full screen). */
+static void controls_card(kui_ui *ui)
+{
     kui_column(ui, KUI_KEY("bar-room"), .width = KUI_GROW, .max_width = BAR_MAX_W + 2 * BAR_MARGIN,
                .pad = { .left = BAR_MARGIN, .right = BAR_MARGIN, .bottom = BAR_MARGIN }) {
-        kui_column(ui, KUI_KEY("bar"), .width = KUI_GROW, .gap = BAR_GAP, .radius = 10,
+        kui_column(ui, KUI_KEY("bar"), .width = KUI_GROW, .radius = 10, .name = "Controls",
                    .pad = { .left = BAR_PAD + 4, .right = BAR_PAD + 4, .top = BAR_PAD,
                             .bottom = BAR_PAD },
-                   .background = KUI_TOKEN(KUI_C_FLYOUT), .border = KUI_TOKEN(KUI_C_CARD_BORDER),
-                   .name = "Controls") {
-            kui_row(ui, KUI_KEY("row1"), .width = KUI_GROW, .height = KUI_FIXED(BAR_ROW1),
-                    .gap = 12, .align_y = KUI_CENTER) {
-                kui_text(ui, now, KUI_KEY("now"), .font = KUI_FONT(KUI_F_CAPTION),
-                         .min_width = hours ? 52 : 38, .text_align = KUI_END,
-                         .color = KUI_TOKEN(KUI_C_TEXT_2));
-                kui_slider(ui, KUI_KEY("seek"), .width = KUI_GROW, .min = 0, .max = tenths,
-                           .value = value, .step = 50, .msg = MSG_SEEK, .name = name,
-                           .tooltip = ab ? "Repeating a part (L: stop)" : NULL,
-                           .flags = length > 0 ? 0 : KUI_DISABLED);
-                kui_text(ui, total, KUI_KEY("total"), .font = KUI_FONT(KUI_F_CAPTION),
-                         .min_width = hours ? 52 : 38, .color = KUI_TOKEN(KUI_C_TEXT_2));
-            }
-            kui_row(ui, KUI_KEY("row2"), .width = KUI_GROW, .height = KUI_FIXED(BAR_ROW2),
-                    .gap = 2, .align_y = KUI_CENTER) {
-                command_button(ui, "play", playing ? ICON_PAUSE : ICON_PLAY,
-                               playing ? "Pause" : "Play", playing ? "Pause (Space)"
-                                                                   : "Play (Space)",
-                               CMD_PLAY_PAUSE);
-                command_button(ui, "previous", ICON_PREVIOUS, "Previous video",
-                               "Previous video (Page Up)", CMD_PREVIOUS_VIDEO);
-                command_button(ui, "next", ICON_NEXT, "Next video", "Next video (Page Down)",
-                               CMD_NEXT_VIDEO);
-                kui_box(ui, .width = KUI_FIXED(10));
-                command_button(ui, "mute", muted ? ICON_MUTED : volume < 50 ? ICON_VOLUME_LOW
-                                                                            : ICON_VOLUME,
-                               muted ? "Sound on" : "Mute", muted ? "Sound on (M)" : "Mute (M)",
-                               CMD_MUTE);
-                char vol[32];
-                snprintf(vol, sizeof vol, "Volume, %u per cent", volume);
-                kui_slider(ui, KUI_KEY("volume"), .width = KUI_FIXED(96), .min = 0, .max = 100,
-                           .value = (int32_t)volume, .step = 5, .msg = MSG_VOLUME, .name = vol);
-                /* what plays, in the middle */
-                const char *title = base_name(player_path());
-                char speed[32] = "";
-                if (player_speed_tenths() != 10)
-                    snprintf(speed, sizeof speed, "  %d.%dx", player_speed_tenths() / 10,
-                             player_speed_tenths() % 10);
-                char middle[400];
-                int chapter = e != NULL ? engine_chapter_at(e, at) : -1;
-                if (chapter >= 0)
-                    snprintf(middle, sizeof middle, "%s  \xC2\xB7  %s%s", title,
-                             e->chapters[chapter].title, speed);
-                else
-                    snprintf(middle, sizeof middle, "%s%s", title, speed);
-                kui_text(ui, middle, KUI_KEY("title"), .width = KUI_GROW, .text_align = KUI_CENTER,
-                         .pad = { .left = 12, .right = 12 }, .color = KUI_TOKEN(KUI_C_TEXT_2));
-                bool any_subs = e != NULL && (e->sub_count > 0 || e->external.count > 0);
-                icon_button(ui, "subtitles", ICON_SUBTITLES, "Subtitles", "Subtitles (S)",
-                            MSG_MENU_POPUP, MENU_SUBTITLES, 0);
-                (void)any_subs;
-                icon_button(ui, "audio", ICON_AUDIO, "Sound and tracks", "Sound and tracks",
-                            MSG_MENU_POPUP, MENU_AUDIO, 0);
-                command_button(ui, "playlist", ICON_PLAYLIST, "Videos in this folder",
-                               "Videos in this folder (Ctrl+L)", CMD_PLAYLIST);
-                icon_button(ui, "more", ICON_MORE, "More", "More", MSG_MENU_POPUP, MENU_MORE, 0);
-                command_button(ui, "full", ui_s.full_screen ? ICON_WINDOWED : ICON_FULL_SCREEN,
-                               ui_s.full_screen ? "Leave full screen" : "Full screen",
-                               ui_s.full_screen ? "Leave full screen (F11, Esc)"
-                                                : "Full screen (F11)",
-                               ui_s.full_screen ? CMD_LEAVE_FULL_SCREEN : CMD_FULL_SCREEN);
-            }
-        }
+                   .background = KUI_TOKEN(KUI_C_FLYOUT), .border = KUI_TOKEN(KUI_C_CARD_BORDER))
+            bar_body(ui);
     }
 }
 
@@ -893,6 +1174,65 @@ static void settings(kui_ui *ui)
     kui_close(ui);
 }
 
+/* The equaliser: on or off, a preset, and each band and the preamp on
+ * a slider of -12..+12 dB with its value beside it. Agents may use it
+ * (it is the sound, as the volume is); Flat undoes any change. */
+static void equalizer(kui_ui *ui)
+{
+    const struct eq_settings *eq = player_eq();
+    open_dialog(ui, "Equaliser", 560, false);
+    /* room on the right for the scroll bar, which shows when the text is
+     * big enough not to fit */
+    kui_scroll(ui, KUI_KEY("rows"), .width = KUI_GROW, .height = KUI_GROW, .gap = 6,
+               .pad = { .right = 14 }) {
+        kui_switch(ui, "Equaliser on", KUI_KEY("on"), .checked = eq->on, .msg = MSG_EQ_ON);
+        int chosen = eq_preset_of(eq);
+        kui_row(ui, KUI_KEY("preset-title"), .width = KUI_GROW, .align_y = KUI_CENTER) {
+            kui_text(ui, "Preset", KUI_KEY("label"), .font = KUI_FONT(KUI_F_STRONG),
+                     .width = KUI_GROW);
+            if (chosen < 0)
+                kui_text(ui, "Custom", KUI_KEY("custom"), .color = KUI_TOKEN(KUI_C_TEXT_3));
+        }
+        for (int r = 0; r < EQ_PRESETS / 4; r++)
+            kui_row(ui, .key = kui_key_n("presets", (uint64_t)r), .width = KUI_GROW, .gap = 8) {
+                for (int i = r * 4; i < r * 4 + 4; i++)
+                    kui_radio(ui, eq_preset_names[i], .key = kui_key_n("preset", (uint64_t)i),
+                              .width = KUI_GROW, .checked = i == chosen,
+                              .msg = MSG_EQ_PRESET + (uint32_t)i);
+            }
+        kui_text(ui, "Bands", KUI_KEY("bands"), .font = KUI_FONT(KUI_F_STRONG));
+        for (int b = 0; b <= EQ_BANDS; b++) {
+            char label[24], value[16], name[64];
+            int db = b == EQ_BANDS ? eq->preamp : eq->gain[b];
+            int hz = b < EQ_BANDS ? eq_frequencies[b] : 0;
+            if (b == EQ_BANDS)
+                snprintf(label, sizeof label, "Preamp");
+            else if (hz >= 1000)
+                snprintf(label, sizeof label, "%d kHz", hz / 1000);
+            else
+                snprintf(label, sizeof label, "%d Hz", hz);
+            snprintf(value, sizeof value, "%+d dB", db);
+            snprintf(name, sizeof name, "%s, %+d decibels", label, db);
+            kui_row(ui, .key = kui_key_n("band", (uint64_t)b), .width = KUI_GROW, .gap = 10,
+                    .height = KUI_FIXED(24), .align_y = KUI_CENTER) {
+                kui_text(ui, label, KUI_KEY("label"), .min_width = 64,
+                         .color = KUI_TOKEN(KUI_C_TEXT_2));
+                kui_slider(ui, KUI_KEY("slider"), .width = KUI_GROW, .min = -EQ_GAIN_MAX,
+                           .max = EQ_GAIN_MAX, .value = db, .step = 1,
+                           .msg = MSG_EQ_BAND + (uint32_t)b, .name = name);
+                kui_text(ui, value, KUI_KEY("value"), .min_width = 52, .text_align = KUI_END,
+                         .font = KUI_FONT(KUI_F_MONO));
+            }
+        }
+        kui_text(ui, "The equaliser shapes the sound as it is played; the files are not "
+                 "changed. It stays as set for every video.", KUI_KEY("note"),
+                 .width = KUI_GROW, .flags = KUI_WRAP, .font = KUI_FONT(KUI_F_CAPTION),
+                 .color = KUI_TOKEN(KUI_C_TEXT_3));
+    }
+    dialog_buttons(ui, NULL, 0, false, false);
+    kui_close(ui);
+}
+
 static void shortcuts(kui_ui *ui)
 {
     static const char *const keys[][2] = {
@@ -973,6 +1313,7 @@ static void dialog(kui_ui *ui)
         break;
     case DIALOG_PROPERTIES: properties(ui); break;
     case DIALOG_SETTINGS:   settings(ui); break;
+    case DIALOG_EQUALIZER:  equalizer(ui); break;
     case DIALOG_SHORTCUTS:  shortcuts(ui); break;
     case DIALOG_ABOUT:      about(ui); break;
     case DIALOG_CLEAR:      clear_dialog(ui); break;
@@ -998,8 +1339,8 @@ void ui_view(kui_ui *ui, const void *state, void *user)
                       .background = loaded ? KUI_ARGB(0xFF000000) : KUI_TOKEN(KUI_C_WINDOW)) {
                 if (loaded) {
                     picture(ui);
-                    if (ui_s.controls_shown)
-                        controls(ui);
+                    if (ui_s.full_screen && ui_s.controls_shown)
+                        controls_card(ui);
                 } else {
                     start_page(ui);
                 }
@@ -1007,6 +1348,8 @@ void ui_view(kui_ui *ui, const void *state, void *user)
             if (ui_s.playlist_shown && !ui_s.full_screen)
                 playlist_panel(ui);
         }
+        if (loaded && !ui_s.full_screen)
+            controls_docked(ui);
     }
     menu(ui);
     dialog(ui);

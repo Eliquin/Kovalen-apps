@@ -289,6 +289,48 @@ enum engine_stop {
  * (FAULT_DECODE). */
 enum engine_fault { FAULT_NONE, FAULT_READ, FAULT_MEMORY, FAULT_DECODE };
 
+/* ------------------------------------------------------------ equaliser */
+
+/* Ten bands an octave apart, 31 Hz to 16 kHz, each -12..+12 dB, and a
+ * preamp of the same range (equalizer.c). */
+#define EQ_BANDS     10
+#define EQ_GAIN_MAX  12
+#define EQ_PRESETS   8
+
+struct eq_settings {
+    bool   on;
+    int8_t preamp;                      /* dB                                       */
+    int8_t gain[EQ_BANDS];              /* dB                                       */
+};
+
+/* The filters made from the settings, with their state (one per sound
+ * thread; not shared). */
+struct eq_filter {
+    bool     active;                    /* off, or flat: the samples are untouched  */
+    float    pre;                       /* the preamp, as a factor                  */
+    uint16_t live;                      /* bit b: band b changes the sound          */
+    float    b0[EQ_BANDS], b1[EQ_BANDS], b2[EQ_BANDS], a1[EQ_BANDS], a2[EQ_BANDS];
+    float    z1[EQ_BANDS][2], z2[EQ_BANDS][2];   /* per band, per channel           */
+};
+
+extern const int eq_frequencies[EQ_BANDS];       /* Hz                              */
+/* The presets: their names and gains (the preamp is made from the gains:
+ * eq_preset). */
+extern const char *const eq_preset_names[EQ_PRESETS];
+/* Settings from preset i (0 is Flat): the gains, a preamp that keeps the
+ * loudest band from clipping by more than half, on. */
+void eq_preset(int i, struct eq_settings *out);
+/* The preset the gains are, or -1 (Custom). */
+int  eq_preset_of(const struct eq_settings *s);
+/* Clamp everything into range (settings read from a file). */
+void eq_clamp(struct eq_settings *s);
+/* Make the filters for `rate` Hz; the state is kept (a change while
+ * playing doesn't click). */
+void eq_design(struct eq_filter *f, const struct eq_settings *s, int rate);
+void eq_reset(struct eq_filter *f);                      /* the state to silence  */
+/* Filter `frames` stereo frames in place (a no-op unless f->active). */
+void eq_process(struct eq_filter *f, int16_t *samples, int frames);
+
 struct engine_options {
     bool     fast;                      /* no clock and no sound: every picture as
                                            soon as it is decoded (bench, tests)    */
@@ -299,6 +341,7 @@ struct engine_options {
     double   speed;                     /* 0 or 1.0: as recorded (engine_speed)     */
     enum engine_fault fault;            /* the self-test only                       */
     long     fault_after;
+    struct eq_settings eq;              /* the equaliser from the first sound       */
 };
 
 struct engine {
@@ -339,6 +382,10 @@ struct engine {
 
     /* Shared, under `lock`. */
     pthread_mutex_t  lock;
+    /* The equaliser the person set (under lock); the sound thread makes
+     * its filters again when eq_version changes. */
+    struct eq_settings eq;
+    unsigned         eq_version;
     pthread_cond_t   reader_cond;       /* room in the queues, a seek, abort        */
     pthread_cond_t   picture_cond;      /* room in the picture queue                */
     bool             abort;
@@ -405,6 +452,9 @@ void picture_release(struct picture *p);
 void engine_seek(struct engine *e, double position);       /* from the start, s */
 void engine_pause(struct engine *e, bool paused);
 void engine_volume(struct engine *e, unsigned volume, bool muted);
+/* The equaliser: from the next sound decoded (the stream's buffer,
+ * VIDEO_STREAM_MS, still plays as it was). */
+void engine_equalizer(struct engine *e, const struct eq_settings *s);
 /* Play at `speed` (clamped to 0.5..2.0): the pictures and the clock at
  * once, the sound - at the same pitch - from what is written next (the
  * stream's buffer, VIDEO_STREAM_MS, still plays at the old speed; the

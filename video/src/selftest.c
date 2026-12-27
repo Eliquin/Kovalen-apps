@@ -946,6 +946,90 @@ static bool write_pattern(const char *path, size_t size, unsigned seed)
     return fclose(f) == 0 && ok;
 }
 
+/* ------------------------------------------------------------ equaliser */
+
+/* A sine of `hz` at `amp` (of full scale), stereo, after `warm` frames
+ * through f; its RMS over the next `frames` frames (left channel). */
+static double eq_rms(struct eq_filter *f, double hz, double amp)
+{
+    enum { WARM = 4800, FRAMES = 9600 };
+    static int16_t buf[2 * (WARM + FRAMES)];
+    for (int i = 0; i < WARM + FRAMES; i++) {
+        int16_t v = (int16_t)lrint(amp * 32767.0 * sin(2 * M_PI * hz * i / VIDEO_RATE));
+        buf[2 * i] = buf[2 * i + 1] = v;
+    }
+    eq_process(f, buf, WARM + FRAMES);
+    double sum = 0;
+    for (int i = WARM; i < WARM + FRAMES; i++)
+        sum += (double)buf[2 * i] * buf[2 * i];
+    return sqrt(sum / FRAMES) / 32767.0;
+}
+
+static void check_equalizer(void)
+{
+    struct eq_settings s = { 0 };
+    struct eq_filter f = { 0 };
+    /* off, and on but flat: the samples are not touched at all */
+    int16_t a[64], b[64];
+    for (int i = 0; i < 64; i++)
+        a[i] = b[i] = (int16_t)(i * 997 - 30000);
+    eq_design(&f, &s, VIDEO_RATE);
+    eq_process(&f, a, 32);
+    s.on = true;
+    eq_design(&f, &s, VIDEO_RATE);
+    eq_process(&f, a, 32);
+    CHECK(!f.active && memcmp(a, b, sizeof a) == 0, "a flat equaliser leaves the sound bit for bit");
+    /* +12 dB at 1 kHz: a 1 kHz tone about 4x (12 dB) louder, 31 Hz and
+     * 16 kHz tones about as they were */
+    s.gain[5] = 12;
+    eq_design(&f, &s, VIDEO_RATE);
+    double at = eq_rms(&f, 1000, 0.05) / (0.05 / sqrt(2));
+    eq_reset(&f);
+    double low = eq_rms(&f, 40, 0.05) / (0.05 / sqrt(2));
+    eq_reset(&f);
+    double high = eq_rms(&f, 15000, 0.05) / (0.05 / sqrt(2));
+    CHECK(at > 3.6 && at < 4.4, "+12 dB at 1 kHz: 1 kHz x%.2f (about 4)", at);
+    CHECK(low > 0.9 && low < 1.15 && high > 0.9 && high < 1.15,
+          "+12 dB at 1 kHz leaves 40 Hz (x%.2f) and 15 kHz (x%.2f)", low, high);
+    /* -12 dB at 1 kHz: a quarter */
+    s.gain[5] = -12;
+    eq_design(&f, &s, VIDEO_RATE);
+    eq_reset(&f);
+    at = eq_rms(&f, 1000, 0.5) / (0.5 / sqrt(2));
+    CHECK(at > 0.2 && at < 0.3, "-12 dB at 1 kHz: x%.2f (about 0.25)", at);
+    /* past full scale: clipped, never wrapped round to the other sign */
+    memset(s.gain, 0, sizeof s.gain);
+    s.preamp = 12;
+    eq_design(&f, &s, VIDEO_RATE);
+    int16_t loud[4] = { 30000, -30000, 20000, -20000 };
+    eq_process(&f, loud, 2);
+    CHECK(loud[0] == 32767 && loud[1] == -32768 && loud[2] == 32767 && loud[3] == -32768,
+          "the preamp clips at full scale (%d %d %d %d)", loud[0], loud[1], loud[2], loud[3]);
+    /* presets, and nonsense put in range */
+    struct eq_settings p;
+    eq_preset(1, &p);
+    CHECK(p.on && eq_preset_of(&p) == 1 && p.gain[0] == 6 && p.preamp == -3,
+          "the Bass preset: its gains and a preamp of -3 dB");
+    eq_preset(0, &p);
+    CHECK(eq_preset_of(&p) == 0 && p.preamp == 0, "Flat is all 0 dB");
+    eq_preset(99, &p);
+    CHECK(eq_preset_of(&p) == 0, "an unknown preset is Flat");
+    p.gain[3] = 1;
+    CHECK(eq_preset_of(&p) == -1, "changed gains are Custom");
+    p.gain[0] = 100;
+    p.gain[1] = -100;
+    p.preamp = 50;
+    eq_clamp(&p);
+    CHECK(p.gain[0] == EQ_GAIN_MAX && p.gain[1] == -EQ_GAIN_MAX && p.preamp == EQ_GAIN_MAX,
+          "out of range is clamped");
+    /* a band too near half the rate is left out, not made unstable */
+    memset(&s, 0, sizeof s);
+    s.on = true;
+    s.gain[9] = 12;
+    eq_design(&f, &s, 32000);
+    CHECK(f.live == 0 && !f.active, "16 kHz at a 32 kHz rate: left out");
+}
+
 static void check_resume_key(void)
 {
     mkdir(TMP_DIR, 0755);
@@ -1464,6 +1548,63 @@ static void check_window(const char *av)
           !ui_s.full_screen, "an agent can't take the screen");
     CHECK(win_act(a, ui_command_id(CMD_SNAPSHOT), KUI_SOURCE_AGENT) == -EACCES,
           "an agent can't save files");
+    /* The docked bar: what plays as tags, the tools, and what a narrower
+     * window gives up (the transport always stays) */
+    int32_t wide = ui_s.picture_w;
+    ui_s.picture_w = 1200;
+    win_poke(a);
+    win_step(a);
+    CHECK(win_meaning_has(a, "Video, H.264") && win_meaning_has(a, "Sound, AAC 2.0") &&
+          win_meaning_has(a, "Picture, 320 by 240"), "the bar's tags say what plays");
+    CHECK(win_meaning_has(a, "Repeat this video, off") && win_meaning_has(a, "Equaliser, off") &&
+          win_meaning_has(a, "Stop"), "the bar's tools");
+    win_key(a, 'r', KUI_MOD_CTRL);
+    CHECK(win_meaning_has(a, "Repeat this video, on"), "Ctrl+R: the Repeat tool shows it is on");
+    win_key(a, 'r', KUI_MOD_CTRL);
+    ui_s.picture_w = 960;
+    win_poke(a);
+    win_step(a);
+    CHECK(win_meaning_has(a, "Video, H.264") && win_meaning_has(a, "Equaliser, off") &&
+          !win_meaning_has(a, "Repeat this video, off"),
+          "960 points: the tags and the Equaliser, not Open, Save and Repeat");
+    ui_s.picture_w = 500;
+    win_poke(a);
+    win_step(a);
+    CHECK(!win_meaning_has(a, "Video, H.264") && !win_meaning_has(a, "Equaliser, off") &&
+          win_meaning_has(a, "Next video") && win_meaning_has(a, "Mute"),
+          "a narrow window drops the tags and the tools, not the transport");
+    ui_s.picture_w = wide;
+    win_poke(a);
+    win_step(a);
+    /* The equaliser: an agent may open it and set it (the sound, as the
+     * volume); Flat undoes it */
+    CHECK(win_act(a, ui_command_id(CMD_EQUALIZER), KUI_SOURCE_AGENT) == 0 &&
+          ui_s.dialog == DIALOG_EQUALIZER, "an agent opens the equaliser");
+    win_step(a);
+    /* kui_act_value queues the move: it arrives at the next step */
+    CHECK(kui_act_value(kui_app_ui(a), ui_eq_slider_id(5), 6, KUI_SOURCE_AGENT, AGENT) == 0,
+          "an agent moves the 1 kHz band");
+    win_step(a);
+    CHECK(player_eq()->gain[5] == 6 && player_eq()->on, "a band moved: +6 dB at 1 kHz, on");
+    win_step(a);
+    CHECK(win_meaning_has(a, "1 kHz, +6 decibels") && win_meaning_has(a, "Custom"),
+          "the band says its value; the gains are Custom");
+    CHECK(player_engine()->eq.gain[5] == 6, "the engine has it");
+    CHECK(kui_act_value(kui_app_ui(a), ui_eq_slider_id(EQ_BANDS), -40, KUI_SOURCE_AGENT,
+                        AGENT) == 0, "an agent moves the preamp past its end");
+    win_step(a);
+    CHECK(player_eq()->preamp == -EQ_GAIN_MAX, "the preamp stops at -12 dB (%d)",
+          player_eq()->preamp);
+    CHECK(win_act(a, ui_eq_preset_id(2), KUI_SOURCE_AGENT) == 0 && eq_preset_of(player_eq()) == 2,
+          "the Treble preset");
+    CHECK(win_act(a, ui_eq_preset_id(0), KUI_SOURCE_AGENT) == 0 && eq_preset_of(player_eq()) == 0 &&
+          player_eq()->preamp == 0, "Flat undoes it");
+    CHECK(win_act(a, ui_eq_switch_id(), KUI_SOURCE_AGENT) == 0 && !player_eq()->on,
+          "the switch turns it off");
+    win_step(a);
+    CHECK(win_meaning_has(a, "Equaliser, off"), "the bar's tool says off");
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    CHECK(ui_s.dialog == DIALOG_NONE, "Esc closes the equaliser");
     win_key(a, KUI_KEY_F11, 0);
     CHECK(ui_s.full_screen && kui_app_full_screen(a), "F11: full screen");
     win_key(a, KUI_KEY_ESCAPE, 0);
@@ -1567,7 +1708,8 @@ static void check_window(const char *av)
 /* The window's pictures: (scene, dark) hashed, and saved with
  * --golden-disk. A changed hash is printed with the new number; the
  * picture is looked at before the number here changes. */
-enum scene { SCENE_START, SCENE_RECENT, SCENE_MENU, SCENE_SETTINGS, SCENE_PAUSED, SCENE_COUNT };
+enum scene { SCENE_START, SCENE_RECENT, SCENE_MENU, SCENE_SETTINGS, SCENE_PAUSED,
+             SCENE_EQUALIZER, SCENE_COUNT };
 
 static int scene(const char *av, enum scene which, bool dark, struct gfx_surface *out)
 {
@@ -1592,6 +1734,16 @@ static int scene(const char *av, enum scene which, bool dark, struct gfx_surface
     case SCENE_SETTINGS:
         ui_s.dialog = DIALOG_SETTINGS;
         break;
+    case SCENE_EQUALIZER: {
+        /* the Rock preset with one band moved: Custom, and the bar's
+         * Equaliser tool on behind the dialog */
+        struct kui_msg m = { .msg = MSG_EQ_PRESET + 4 };
+        player_update(a, NULL, &m, NULL);
+        m = (struct kui_msg){ .msg = MSG_EQ_BAND + 3, .value = 4 };
+        player_update(a, NULL, &m, NULL);
+        ui_s.dialog = DIALOG_EQUALIZER;
+        break;
+    }
     case SCENE_PAUSED:
         player_pause(true);
         if (!win_until(a, have_picture, WAIT_LIMIT_MS)) {
@@ -1619,7 +1771,8 @@ static void check_pictures(const char *av, bool clips)
         [SCENE_RECENT]   = { "recent",   0x4077747a8fb87c1bull, 0x70cec5f1e71dbdbfull },
         [SCENE_MENU]     = { "menu",     0xc0b18d5072231b0eull, 0x07615e8399ac2501ull },
         [SCENE_SETTINGS] = { "settings", 0x0e362b2c7c894045ull, 0xfee801abf85e18f0ull },
-        [SCENE_PAUSED]   = { "paused",   0xa24b96ff4929ff40ull, 0x050d30dbc4220e57ull },
+        [SCENE_PAUSED]   = { "paused",   0xb4003d5999844591ull, 0xf7b506766bfce81dull },
+        [SCENE_EQUALIZER] = { "equalizer", 0x99b5ce1a84bc1356ull, 0x2aadd1185a8a31feull },
     };
     for (int i = 0; i < SCENE_COUNT; i++) {
         if (i == SCENE_PAUSED && !clips)
@@ -1695,6 +1848,7 @@ int video_selftest(int argc, char **argv)
         check_external_srt(av);
         check_damaged(bad);
     }
+    check_equalizer();
     check_stops(av, list != NULL);
     fflush(stdout);
     check_window(av);
