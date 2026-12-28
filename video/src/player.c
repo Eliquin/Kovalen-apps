@@ -96,6 +96,7 @@ static struct {
     unsigned          volume;
     bool              muted;
     int               speed_tenths;
+    struct eq_settings eq;                      /* the equaliser (saved)          */
     double            ab_a, ab_b;               /* < 0: not set */
     bool              repeat;
     double            audio_delay, subs_delay;
@@ -188,6 +189,7 @@ const char *player_error(void) { return p.error; }
 unsigned player_volume(void) { return p.volume; }
 bool player_muted(void) { return p.muted; }
 int player_speed_tenths(void) { return p.speed_tenths; }
+const struct eq_settings *player_eq(void) { return &p.eq; }
 struct engine *player_engine(void) { return p.loaded ? &p.engine : NULL; }
 const struct playlist *player_playlist(void) { return &p.playlist; }
 long player_playlist_at(void) { return p.playlist_at; }
@@ -287,6 +289,7 @@ static void test_settings(void)
     p.subs_size = 100;
     snprintf(p.scaler, sizeof p.scaler, "bilinear");
     p.recent_count = 0;
+    memset(&p.eq, 0, sizeof p.eq);
 }
 
 static void load_settings(void)
@@ -300,6 +303,21 @@ static void load_settings(void)
     p.seek_step = (int)settings_get_int_in(s, "player", "seek_step", 5, 1, 60);
     p.subs_size = (int)settings_get_int_in(s, "subtitles", "size", 100, 75, 200);
     p.subs_box = settings_get_bool(s, "subtitles", "box", false);
+    /* the equaliser: off unless the file says on; a band that is missing
+     * or not a number reads as 0 dB, and everything is kept in range */
+    memset(&p.eq, 0, sizeof p.eq);
+    p.eq.on = settings_get_bool(s, "equalizer", "on", false);
+    p.eq.preamp = (int8_t)settings_get_int_in(s, "equalizer", "preamp", 0, -EQ_GAIN_MAX,
+                                              EQ_GAIN_MAX);
+    const char *gains[EQ_BANDS];
+    size_t bands = settings_get_list(s, "equalizer", "gains", gains, EQ_BANDS);
+    for (size_t b = 0; b < bands; b++) {
+        char *end;
+        long v = strtol(gains[b], &end, 10);
+        p.eq.gain[b] = (int8_t)(end != gains[b] && *end == '\0' && v >= -EQ_GAIN_MAX &&
+                                v <= EQ_GAIN_MAX ? v : 0);
+    }
+    eq_clamp(&p.eq);
     const char *scaler = settings_get_string(s, "video", "scaler", "bilinear");
     snprintf(p.scaler, sizeof p.scaler, "%s", scaler_flags_for(scaler) > 0 ? scaler : "bilinear");
     /* recent files: three lists of the same length (a broken file: the
@@ -413,6 +431,23 @@ static void remember_position(void)
     }
 }
 
+static void save_eq(void)
+{
+    if (p.prefs == NULL || p.test)
+        return;
+    char text[EQ_BANDS][8];
+    const char *gains[EQ_BANDS];
+    for (int b = 0; b < EQ_BANDS; b++) {
+        snprintf(text[b], sizeof text[b], "%d", p.eq.gain[b]);
+        gains[b] = text[b];
+    }
+    settings_set_bool(p.prefs, "equalizer", "on", p.eq.on);
+    settings_set_int(p.prefs, "equalizer", "preamp", p.eq.preamp);
+    settings_set_list(p.prefs, "equalizer", "gains", gains, EQ_BANDS);
+    if (settings_dirty(p.prefs))
+        settings_save(p.prefs);
+}
+
 static void save_settings(void)
 {
     if (p.prefs == NULL || p.test)
@@ -500,7 +535,7 @@ static void open_file(const char *path)
     p.rotation = 0;
     p.audio_delay = p.subs_delay = 0;
     struct engine_options opt = { .volume = p.volume, .muted = p.muted || p.test,
-                                  .speed = p.speed_tenths / 10.0,
+                                  .speed = p.speed_tenths / 10.0, .eq = p.eq,
                                   .bitexact = ui_s.headless };  /* the same picture each test */
     if (p.test)
         opt.volume = 0;
@@ -1185,7 +1220,7 @@ bool command_enabled(enum command c)
     bool video = e != NULL && e->video_index >= 0;
     switch (c) {
     case CMD_OPEN: case CMD_SETTINGS: case CMD_SHORTCUTS: case CMD_ABOUT: case CMD_EXIT:
-    case CMD_PLAYLIST: case CMD_ALWAYS_CONTROLS: case CMD_FULL_SCREEN:
+    case CMD_PLAYLIST: case CMD_ALWAYS_CONTROLS: case CMD_FULL_SCREEN: case CMD_EQUALIZER:
     case CMD_LEAVE_FULL_SCREEN:
         return true;
     case CMD_CLEAR_HISTORY:
@@ -1375,6 +1410,7 @@ void command_run(enum command c, enum kui_source source)
     case CMD_PLAYLIST:          ui_s.playlist_shown = !ui_s.playlist_shown; break;
     case CMD_ALWAYS_CONTROLS:   ui_s.always_controls = !ui_s.always_controls; break;
     case CMD_SETTINGS:          ui_s.dialog = DIALOG_SETTINGS; break;
+    case CMD_EQUALIZER:         ui_s.dialog = DIALOG_EQUALIZER; break;
     case CMD_SHORTCUTS:         ui_s.dialog = DIALOG_SHORTCUTS; break;
     case CMD_ABOUT:             ui_s.dialog = DIALOG_ABOUT; break;
     case CMD_CLEAR_HISTORY:     ui_s.dialog = DIALOG_CLEAR; break;
@@ -1452,6 +1488,32 @@ static void setting(const struct kui_msg *m, int which)
     if (!p.test && settings_dirty(s))
         settings_save(s);
     picture_changed();
+}
+
+/* The equaliser's dialog: the switch, a preset, a band or the preamp.
+ * The person's or an agent's (it is the sound, as the volume is; nothing
+ * is lost by it and Flat undoes it). Moving a band turns it on. */
+static void equalizer_message(const struct kui_msg *m)
+{
+    if (m->msg == MSG_EQ_ON) {
+        p.eq.on = m->value != 0;
+    } else if (m->msg >= MSG_EQ_PRESET && m->msg < MSG_EQ_PRESET + EQ_PRESETS) {
+        eq_preset((int)(m->msg - MSG_EQ_PRESET), &p.eq);
+    } else if (m->msg >= MSG_EQ_BAND && m->msg <= MSG_EQ_BAND + EQ_BANDS) {
+        if (m->value < -EQ_GAIN_MAX || m->value > EQ_GAIN_MAX)
+            return;
+        unsigned band = m->msg - MSG_EQ_BAND;
+        if (band == EQ_BANDS)
+            p.eq.preamp = (int8_t)m->value;
+        else
+            p.eq.gain[band] = (int8_t)m->value;
+        p.eq.on = true;
+    } else {
+        return;
+    }
+    if (p.loaded)
+        engine_equalizer(&p.engine, &p.eq);
+    save_eq();
 }
 
 static void clear_history(const struct kui_msg *m)
@@ -1702,8 +1764,10 @@ static void on_picture(const struct kui_msg *m)
         break;
     case KUI_WHAT_LEAVE:
         /* into the controls over the picture (they stay), or out of the
-         * window (they go as usual) */
-        ui_s.pointer_on_controls = m->y >= ui_s.picture_h - ui_controls_height(
+         * window (they go as usual); in a window the bar is docked and
+         * always there */
+        ui_s.pointer_on_controls = ui_s.full_screen &&
+                                   m->y >= ui_s.picture_h - ui_controls_height(
                                                 kui_scale(kui_app_ui(ui_s.kui))) - 8 &&
                                    m->y < ui_s.picture_h && m->x >= 0 &&
                                    m->x < ui_s.picture_w;
@@ -1998,6 +2062,8 @@ void player_update(kui_app *app, void *state, const struct kui_msg *m, void *use
     default:
         if (m->msg > MSG_SETTING && m->msg <= MSG_SETTING + SET_SCALER + 3)
             setting(m, (int)(m->msg - MSG_SETTING));
+        else if (m->msg >= MSG_EQ_ON && m->msg <= MSG_EQ_BAND + EQ_BANDS)
+            equalizer_message(m);
         break;
     }
 }

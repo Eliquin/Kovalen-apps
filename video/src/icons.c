@@ -46,6 +46,7 @@ struct icon_def {
 #define RECT(x0, y0, x1, y1, r)          { S_RRECT, false, 0, { x0, y0, x1, y1, r } }
 #define CUTRECT(x0, y0, x1, y1, r)       { S_RRECT, true, 0, { x0, y0, x1, y1, r } }
 #define DISC(x, y, r)                    { S_DISC, false, 0, { x, y, r } }
+#define CUTDISC(x, y, r)                 { S_DISC, true, 0, { x, y, r } }
 #define ARC(x, y, r0, r1, a, b)          { S_ARC, false, 0, { x, y, r0, r1, a, b } }
 
 /* The speaker: a box and a cone. */
@@ -111,6 +112,25 @@ static const struct icon_def defs[ICON_COUNT] = {
                           CUTRECT(0.75f, 0.20f, 0.81f, 0.30f, 0.01f),
                           CUTRECT(0.75f, 0.45f, 0.81f, 0.55f, 0.01f),
                           CUTRECT(0.75f, 0.70f, 0.81f, 0.80f, 0.01f) } },
+    [ICON_STOP]  = { 1, { RECT(0.24f, 0.24f, 0.76f, 0.76f, 0.06f) } },
+    /* open: a folder outline with an arrow coming up out of it */
+    [ICON_OPEN]  = { 5, { RECT(0.08f, 0.30f, 0.92f, 0.82f, 0.06f),
+                          CUTRECT(0.15f, 0.37f, 0.85f, 0.75f, 0.03f),
+                          RECT(0.08f, 0.20f, 0.42f, 0.34f, 0.04f),
+                          POLY3(0.50f, 0.42f, 0.64f, 0.58f, 0.36f, 0.58f),
+                          RECT(0.45f, 0.56f, 0.55f, 0.68f, 0.01f) } },
+    /* save the picture: a camera, its body, the bump and the lens */
+    [ICON_SNAPSHOT] = { 5, { RECT(0.08f, 0.28f, 0.92f, 0.82f, 0.10f),
+                             CUTRECT(0.15f, 0.35f, 0.85f, 0.75f, 0.06f),
+                             POLY4(0.33f, 0.29f, 0.40f, 0.17f, 0.60f, 0.17f, 0.67f, 0.29f),
+                             DISC(0.50f, 0.55f, 0.18f), CUTDISC(0.50f, 0.55f, 0.11f) } },
+    /* the equaliser: three sliders, each a line with its knob */
+    [ICON_EQUALIZER] = { 6, { RECT(0.18f, 0.12f, 0.26f, 0.88f, 0.03f),
+                              RECT(0.46f, 0.12f, 0.54f, 0.88f, 0.03f),
+                              RECT(0.74f, 0.12f, 0.82f, 0.88f, 0.03f),
+                              RECT(0.10f, 0.56f, 0.34f, 0.70f, 0.04f),
+                              RECT(0.38f, 0.28f, 0.62f, 0.42f, 0.04f),
+                              RECT(0.66f, 0.62f, 0.90f, 0.76f, 0.04f) } },
     /* a loop: most of a ring with an arrow head */
     [ICON_REPEAT] = { 2, { ARC(0.50f, 0.50f, 0.24f, 0.32f, -60, 220),
                            POLY3(0.62f, 0.10f, 0.86f, 0.24f, 0.60f, 0.38f) } },

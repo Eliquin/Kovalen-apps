@@ -391,8 +391,10 @@ static void paint(void *user, struct gfx_surface *s, struct gfx_rect r,
     }
 
     if (player_loaded()) {
-        /* subtitles above the controls while they show */
-        int32_t bottom = ui_s.controls_shown ? r.y + r.h - ui_controls_height(scale)
+        /* subtitles above the controls while they show over the picture
+         * (full screen; in a window the bar is docked under it) */
+        int32_t bottom = ui_s.full_screen && ui_s.controls_shown
+                                             ? r.y + r.h - ui_controls_height(scale)
                                              - kui_scaled(16, scale)
                                              : r.y + r.h - r.h / 14;
         char text[VIDEO_TEXT_MAX];

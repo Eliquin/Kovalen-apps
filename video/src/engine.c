@@ -775,7 +775,29 @@ struct sound_state {
     int16_t          *stretched;            /* its output, STRETCH_OUT frames           */
     int               failing;              /* packets failed in a row                 */
     long              packets;              /* decoded: for the self-test's fault      */
+    struct eq_filter  eq;                   /* the equaliser's filters (equalizer.c)   */
+    unsigned          eq_version;           /* the settings they were made from        */
+    int               eq_serial;            /* the place they last ran at (a seek resets) */
 };
+
+/* The equaliser's filters, made again when the person changed it; their
+ * state back to silence after a seek. */
+static void eq_follow(struct engine *e, struct sound_state *ss)
+{
+    pthread_mutex_lock(&e->lock);
+    bool changed = e->eq_version != ss->eq_version;
+    struct eq_settings settings = e->eq;
+    unsigned version = e->eq_version;
+    pthread_mutex_unlock(&e->lock);
+    if (changed) {
+        eq_design(&ss->eq, &settings, VIDEO_RATE);
+        ss->eq_version = version;
+    }
+    if (ss->eq_serial != ss->serial) {
+        eq_reset(&ss->eq);
+        ss->eq_serial = ss->serial;
+    }
+}
 
 /* Write `frames` frames of s16 stereo to the stream; false when a seek
  * or the end made them unwanted. In fast mode the sound goes nowhere. */
@@ -886,6 +908,8 @@ static void sound_frame(struct engine *e, struct sound_state *ss, AVFrame *frame
                           frame->nb_samples);
     if (got <= 0)
         return;
+    eq_follow(e, ss);
+    eq_process(&ss->eq, (int16_t *)ss->buffer, got);
     const int16_t *samples = (const int16_t *)ss->buffer;
     /* Cut within the frame at the target. */
     if (pts < ss->target) {
@@ -952,7 +976,9 @@ static void receive_sound(struct engine *e, struct sound_state *ss, AVFrame *fra
 static void *audio_main(void *arg)
 {
     struct engine *e = arg;
-    struct sound_state ss = { .index = -1, .serial = -1, .next_pts = NAN };
+    /* eq_version ~0: the filters are made at the first sound */
+    struct sound_state ss = { .index = -1, .serial = -1, .next_pts = NAN,
+                              .eq_version = ~0u, .eq_serial = -1 };
     AVFrame *frame = av_frame_alloc();
     for (;;) {
         struct pkt_node *n = queue_get(e, &e->aq);
@@ -1274,6 +1300,17 @@ void engine_volume(struct engine *e, unsigned volume, bool muted)
         audio_stream_volume(e->stream, volume, muted);
 }
 
+void engine_equalizer(struct engine *e, const struct eq_settings *s)
+{
+    pthread_mutex_lock(&e->lock);
+    e->eq = *s;
+    eq_clamp(&e->eq);
+    e->eq_version++;
+    if (e->eq_version == ~0u)           /* never the sound thread's "not made" */
+        e->eq_version = 0;
+    pthread_mutex_unlock(&e->lock);
+}
+
 static const char *track_label(const struct track *tracks, int count, int index)
 {
     for (int i = 0; i < count; i++)
@@ -1483,6 +1520,8 @@ int engine_open(struct engine *e, const char *path, const struct engine_options 
     e->audio_index = -1;
     e->sub_choice = SUB_OFF;
     e->opt = *opt;
+    e->eq = opt->eq;
+    eq_clamp(&e->eq);
     e->speed = 1.0;
     if (opt->speed > 0 && opt->speed != 1.0)
         e->speed = opt->speed < STRETCH_SPEED_MIN ? STRETCH_SPEED_MIN

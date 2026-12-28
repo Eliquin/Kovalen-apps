@@ -46,7 +46,7 @@ struct bitmap_sub;
 enum icon {
     ICON_PLAY, ICON_PAUSE, ICON_PREVIOUS, ICON_NEXT, ICON_VOLUME, ICON_VOLUME_LOW, ICON_MUTED,
     ICON_SUBTITLES, ICON_AUDIO, ICON_FULL_SCREEN, ICON_WINDOWED, ICON_MORE, ICON_PLAYLIST,
-    ICON_FILM, ICON_REPEAT, ICON_COUNT
+    ICON_FILM, ICON_REPEAT, ICON_STOP, ICON_OPEN, ICON_SNAPSHOT, ICON_EQUALIZER, ICON_COUNT
 };
 #define ICON_SIZE_MAX 256
 /* The icon at `size` pixels into out (white, coverage as alpha): 0,
@@ -97,7 +97,7 @@ enum command {
     CMD_PREVIOUS_VIDEO, CMD_NEXT_VIDEO,
     /* Audio */
     CMD_VOLUME_UP, CMD_VOLUME_DOWN, CMD_MUTE, CMD_NEXT_AUDIO, CMD_AUDIO_EARLIER,
-    CMD_AUDIO_LATER, CMD_AUDIO_DELAY_RESET,
+    CMD_AUDIO_LATER, CMD_AUDIO_DELAY_RESET, CMD_EQUALIZER,
     /* Subtitles */
     CMD_SUBTITLES_OFF, CMD_NEXT_SUBTITLES, CMD_SUBTITLES_EXTERNAL, CMD_SUBS_EARLIER,
     CMD_SUBS_LATER, CMD_SUBS_DELAY_RESET, CMD_SUBS_BIGGER, CMD_SUBS_SMALLER,
@@ -150,6 +150,11 @@ enum {
     MSG_SUBS_READ,                      /* the chosen .srt's task came back    */
     MSG_CLEAR_CONFIRM,                  /* "Clear" in the clear-history dialog */
     MSG_SETTING = 100,                  /* + enum setting: a settings control  */
+    /* the equaliser's dialog (agents too: it is the sound, like the volume) */
+    MSG_EQ_ON = 200,                    /* its switch: .value 0 or 1           */
+    MSG_EQ_PRESET = 210,                /* + the preset (EQ_PRESETS radios)    */
+    MSG_EQ_BAND = 230,                  /* + the band: .value dB; + EQ_BANDS:
+                                           the preamp                          */
 };
 
 /* The settings dialog's controls (MSG_SETTING + each). */
@@ -163,7 +168,7 @@ enum setting {
 enum fit { FIT_FIT, FIT_FILL, FIT_STRETCH, FIT_ORIGINAL };
 enum aspect { ASPECT_AUTO, ASPECT_16_9, ASPECT_4_3, ASPECT_21_9 };
 enum dialog { DIALOG_NONE, DIALOG_GOTO, DIALOG_PROPERTIES, DIALOG_SETTINGS, DIALOG_SHORTCUTS,
-              DIALOG_ABOUT, DIALOG_CLEAR, DIALOG_TYPED_OPEN };
+              DIALOG_ABOUT, DIALOG_CLEAR, DIALOG_TYPED_OPEN, DIALOG_EQUALIZER };
 enum menu { MENU_NONE = -1, MENU_FILE, MENU_PLAYBACK, MENU_AUDIO, MENU_SUBTITLES, MENU_VIDEO,
             MENU_VIEW, MENU_HELP, MENU_COUNT, MENU_POPUP = 50, MENU_MORE };
 
@@ -243,6 +248,9 @@ kui_id ui_command_id(enum command c);
 kui_id ui_picture_id(void);
 kui_id ui_seek_id(void);
 kui_id ui_volume_id(void);
+kui_id ui_eq_slider_id(int band);       /* EQ_BANDS: the preamp              */
+kui_id ui_eq_preset_id(int preset);
+kui_id ui_eq_switch_id(void);
 kui_id ui_menu_title_id(int menu);
 /* The picture element's painter (picture.c) and what it shows. */
 extern const struct kui_painter *picture_painter(void);
@@ -265,6 +273,7 @@ double      player_duration(void);       /* 0: unknown                       */
 unsigned    player_volume(void);
 bool        player_muted(void);
 int         player_speed_tenths(void);
+const struct eq_settings *player_eq(void); /* the equaliser as set            */
 struct engine *player_engine(void);      /* NULL while nothing is open       */
 const struct playlist *player_playlist(void);
 long        player_playlist_at(void);    /* the open file's place, -1        */
