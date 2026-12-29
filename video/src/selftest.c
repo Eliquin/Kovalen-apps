@@ -1811,7 +1811,7 @@ static void check_window(const char *av)
     if (a == NULL)
         return;
     CHECK(player_loaded() && win_until(a, have_picture, WAIT_LIMIT_MS), "the first picture");
-    CHECK(strcmp(kui_app_title(a), "h264-aac-movtext.mp4 - Video Player") == 0, "the title: %s",
+    CHECK(strcmp(kui_app_title(a), "h264-aac-movtext.mp4") == 0, "the title: %s",
           kui_app_title(a));
     CHECK(win_meaning_has(a, "Playing: h264-aac-movtext.mp4"), "the picture says what plays");
     win_key(a, KUI_KEY_SPACE, 0);
@@ -1827,6 +1827,23 @@ static void check_window(const char *av)
           !ui_s.full_screen, "an agent can't take the screen");
     CHECK(win_act(a, ui_command_id(CMD_SNAPSHOT), KUI_SOURCE_AGENT) == -EACCES,
           "an agent can't save files");
+    /* The pointer hides over a playing picture once the controls go
+     * (the owner saw it stay in full screen): the person points at the
+     * picture, then stops; the hide time is passed without waiting it. */
+    {
+        win_time += 5;
+        struct kui_event mv = { .size = sizeof mv, .kind = KUI_EV_POINTER_MOVE,
+                                .x = WIN_W / 2, .y = WIN_H / 3, .time_ms = win_time };
+        kui_app_event(a, &mv);
+        win_step(a);
+        CHECK(ui_s.controls_shown, "a pointer move shows the controls");
+        ui_s.motion_ms = uptime_ms() - CONTROLS_MS - 1;
+        win_step(a);
+        win_step(a);
+        CHECK(!player_paused() && !ui_s.controls_shown, "the controls hide while it plays");
+        CHECK(kui_cursor(kui_app_ui(a)) == KUI_CURSOR_NONE, "the pointer hides (cursor %d)",
+              (int)kui_cursor(kui_app_ui(a)));
+    }
     /* The docked bar: what plays as tags, the tools, and what a narrower
      * window gives up (the transport always stays) */
     int32_t wide = ui_s.picture_w;

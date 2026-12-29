@@ -51,7 +51,7 @@
 
 #define TICK_MS           40        /* while a film plays                      */
 #define TICK_IDLE_MS      250       /* paused, or nothing open: messages expire */
-#define CONTROLS_MS       2500      /* the controls hide after this while playing */
+
 #define OSD_MS            2500
 #define FLASH_MS          500
 #define DRAG_SEEK_MS      120       /* dragging the bar seeks this often         */
@@ -503,19 +503,21 @@ static void remember_window(void)
         settings_set_int(p.prefs, "window", "height", h);
 }
 
+/* The window's title: the playing item's name alone (the owner, 29
+ * December 2026), "Video Player" with nothing open. A name too long for
+ * the title is cut on a whole character. */
 static void set_title(void)
 {
     char title[KUI_TITLE_MAX];
     if (p.loaded || p.error[0]) {
-        /* the name cut on a whole character to leave room for ours */
         const char *name = base_name(p.path);
-        size_t n = strlen(name), room = sizeof title - sizeof " - Video Player";
-        if (n > room) {
-            n = room;
+        size_t n = strlen(name);
+        if (n > sizeof title - 1) {
+            n = sizeof title - 1;
             while (n > 0 && ((unsigned char)name[n] & 0xC0) == 0x80)
                 n--;
         }
-        snprintf(title, sizeof title, "%.*s - Video Player", (int)n, name);
+        snprintf(title, sizeof title, "%.*s", (int)n, name);
     } else {
         snprintf(title, sizeof title, "Video Player");
     }

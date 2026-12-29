@@ -37,6 +37,10 @@
 
 #include "kui/kui.h"
 
+/* The controls hide after this long without the pointer while a film
+ * plays (player.c; the self-test passes it without waiting). */
+#define CONTROLS_MS 2500
+
 struct engine;
 struct picture;
 struct bitmap_sub;
