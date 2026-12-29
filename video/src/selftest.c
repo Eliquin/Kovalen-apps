@@ -292,6 +292,23 @@ static void check_subtitle_parsing(void)
     sub_list_clear(&l);
     CHECK(sub_parse_srt(&l, "nonsense\n\n", 10, NULL) == 0, "no cues");
     sub_list_clear(&l);
+    /* an .ass file: its own Format (Text last, Start and End where it
+     * says), the styling out, Comment lines and bad times passed over */
+    static const char ass[] =
+        "\xEF\xBB\xBF[Script Info]\r\nTitle: x\r\n\r\n[V4+ Styles]\r\nFormat: Name\r\n"
+        "[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
+        "Effect, Text\r\n"
+        "Dialogue: 0,0:00:01.50,0:00:03.00,Default,,0,0,0,,{\\i1}Hello,{\\b1} you\\Nthere\r\n"
+        "Comment: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,not shown\r\n"
+        "Dialogue: 0,0:61:00.00,0:62:00.00,Default,,0,0,0,,bad minutes\r\n"
+        "Dialogue: 0,1:00:00.25,1:00:02.00,Default,,0,0,0,,Later\r\n";
+    CHECK(sub_is_ass(ass, sizeof ass - 1) && sub_parse_file(&l, ass, sizeof ass - 1, NULL) == 2,
+          "an .ass file: two lines (%zu)", l.count);
+    char shown[VIDEO_TEXT_MAX];
+    CHECK(l.count == 2 && sub_list_text_at(&l, 2.0, shown, sizeof shown) > 0 &&
+          strcmp(shown, "Hello, you\nthere") == 0 && fabs(l.items[1].start - 3600.25) < 1e-6,
+          "its text without the styling: \"%s\"", l.count ? shown : "");
+    sub_list_clear(&l);
     /* hours past six digits are no time (sscanf's %u was undefined past
      * UINT_MAX); six digits are */
     static const char huge[] = "1\n99999999999:00:00,000 --> 99999999999:00:01,000\nx\n\n"
@@ -505,6 +522,266 @@ static void check_clip(const char *dir, const char *name)
     picture_release(&cur);
     scaler_free(&sc);
     engine_close(&e);
+}
+
+/* ------------------------------------------- 3b. the long clips: seek, sync */
+
+/* Longer clips the app's own test brings (video/video.mk makes them with
+ * the build machine's ffmpeg and hands them to Kovalen's test runner,
+ * which puts them in Kovalen/extapps beside the package): 14 s of H.264
+ * and AAC with a keyframe every second, as Matroska (indexed) and as an
+ * MPEG transport stream (no index: the timestamps-only seek). */
+#define LONG_DIR   "/disk/Kovalen/extapps"
+#define LONG_SECONDS 14.0
+
+/* Seek back again and again, to the start and past it (the owner, 28
+ * December 2026: "I should be able to fast backwards until the start").
+ * Each seek's first picture is at its target, give or take a picture. */
+static void check_seek_back(const char *path, const char *name)
+{
+    struct engine e;
+    struct engine_options opt = { .volume = 0, .muted = true };
+    char why[256];
+    int before = failures;
+    if (engine_open(&e, path, &opt, false, why, sizeof why) < 0) {
+        CHECK(false, "%s opens: %s", name, why);
+        return;
+    }
+    struct picture cur = { 0 };
+    static const double steps[] = { 12, 9.5, 7, 4.5, 2, 0.4, -5, 0 };
+    char seen[256] = "";
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+        double want = steps[i] < 0 ? 0 : steps[i];
+        engine_seek(&e, steps[i]);
+        double at = first_picture_after_seek(&e, &cur);
+        CHECK(at >= want - 0.05 && at <= want + 0.1, "%s: a seek back to %.1f s: the picture "
+              "at %.3f", name, steps[i], at);
+        if (used < sizeof seen)
+            used += (size_t)snprintf(seen + used, sizeof seen - used, "%s%.2f",
+                                     i ? " " : "", at);
+    }
+    /* and it plays on from the start */
+    double limit = seconds_now() + WAIT_LIMIT_MS / 1000.0;
+    while (seconds_now() < limit && engine_position(&e) < 0.6) {
+        engine_pick(&e, engine_clock(&e, uptime_ns()), &cur);
+        nap_ms(5);
+    }
+    CHECK(engine_position(&e) >= 0.6, "%s: plays on from the start (%.2f)", name,
+          engine_position(&e));
+    printf("%s %s: seeks back 12, 9.5, 7, 4.5, 2, 0.4, -5, 0: pictures at %s\n",
+           failures == before ? "ok  " : "FAIL", name, seen);
+    picture_release(&cur);
+    engine_close(&e);
+}
+
+/* Play `seconds` as the player does (the clock, the picture due), and
+ * return the largest lag of the picture shown behind the clock in the
+ * last `window` seconds. */
+static double play_lag(struct engine *e, struct picture *cur, double seconds, double window,
+                       double *mean)
+{
+    double start = seconds_now(), worst = 0, sum = 0;
+    long count = 0;
+    while (seconds_now() - start < seconds && !engine_ended(e)) {
+        double clock = engine_clock(e, uptime_ns());
+        engine_pick(e, clock, cur);
+        if (cur->frame != NULL && seconds_now() - start >= seconds - window &&
+            !engine_waiting(e)) {
+            double lag = clock - (cur->pts + cur->duration);
+            if (lag < 0)
+                lag = 0;
+            if (lag > worst)
+                worst = lag;
+            sum += lag;
+            count++;
+        }
+        nap_ms(8);
+    }
+    *mean = count > 0 ? sum / (double)count : NAN;
+    return count > 0 ? worst : NAN;
+}
+
+/* A decoder that stalls 2.5 s and then only just keeps up: the pictures
+ * must be back with the sound within seconds, not stay 2.5 s behind. */
+static void check_late_pictures(const char *path)
+{
+    struct engine e;
+    struct engine_options opt = { .volume = 0, .muted = true, .fault = FAULT_SLOW_VIDEO,
+                                  .fault_after = 50 };
+    char why[256];
+    int before = failures;
+    if (engine_open(&e, path, &opt, false, why, sizeof why) < 0) {
+        CHECK(false, "sync.mkv opens: %s", why);
+        return;
+    }
+    struct picture cur = { 0 };
+    double mean = NAN;
+    /* the stall starts about 2 s in and lasts 2.5 s; measured from 8.5 s */
+    double worst = play_lag(&e, &cur, 10.0, 1.5, &mean);
+    CHECK(!isnan(worst) && worst < 0.6 && mean < 0.3, "after a decoder stall the pictures "
+          "are with the sound again: %.3f s behind at worst, %.3f on average", worst, mean);
+    CHECK(e.key_skips >= 1, "the late pictures were skipped to a keyframe (%ld)", e.key_skips);
+    printf("%s late pictures: a 2.5 s decoder stall, then a decoder at %.0f%% of real time: "
+           "%.3f s behind at worst (%.3f on average) in 8.5-10 s; %ld skips to a keyframe "
+           "(%ld packets), %.2f s lightened, %ld dropped\n",
+           failures == before ? "ok  " : "FAIL", 100 * SLOW_COST, worst, mean, e.key_skips,
+           e.late_packets, e.lightened, e.dropped);
+    picture_release(&cur);
+    engine_close(&e);
+}
+
+/* The time heard at stream frame `frames`, from the self-test's own
+ * record of what was written where (independent of the clock's anchors). */
+static double heard_at(struct engine *e, uint64_t frames)
+{
+    double t = NAN;
+    pthread_mutex_lock(&e->lock);
+    unsigned long n = e->sound_log_at < SOUND_LOG_MAX ? e->sound_log_at : SOUND_LOG_MAX;
+    uint64_t best = 0;
+    for (unsigned long i = 0; i < n; i++) {
+        const struct sound_mark *m = &e->sound_log[i];
+        if (m->frame <= frames && (isnan(t) || m->frame >= best)) {
+            best = m->frame;
+            t = m->pts + (double)(frames - m->frame) * m->speed / VIDEO_RATE;
+        }
+    }
+    pthread_mutex_unlock(&e->lock);
+    return t;
+}
+
+/* 40 sound packets lost (0.85 s): the clock must tell the time of the
+ * sound heard after the gap, not of the sound that was never there. */
+static void check_sound_gap(const char *path)
+{
+    struct engine e;
+    struct engine_options opt = { .volume = 0, .muted = true, .fault = FAULT_SOUND_GAP,
+                                  .fault_after = 100 };
+    char why[256];
+    int before = failures;
+    if (engine_open(&e, path, &opt, false, why, sizeof why) < 0) {
+        CHECK(false, "sync.mkv opens: %s", why);
+        return;
+    }
+    if (e.stream < 0) {
+        printf("not run: the sound gap (no sound device: the clock is the monotonic one)\n");
+        engine_close(&e);
+        return;
+    }
+    struct picture cur = { 0 };
+    double worst = 0, start = seconds_now();
+    long samples = 0;
+    while (seconds_now() - start < 7.0) {
+        uint64_t frames, at;
+        struct audio_stream_status st;
+        if (audio_stream_position(e.stream, &frames, &at, &st) == 0) {
+            double heard = heard_at(&e, frames);
+            double clock = engine_clock(&e, at);
+            engine_pick(&e, clock, &cur);
+            /* from 1 s after the gap (100 packets of 1024 at 48 kHz: 2.1 s) */
+            if (!isnan(heard) && heard - e.start > 4.0 && !engine_waiting(&e)) {
+                double off = fabs(clock - heard);
+                if (off > worst)
+                    worst = off;
+                samples++;
+            }
+        }
+        nap_ms(20);
+    }
+    CHECK(samples > 20 && worst < 0.06, "after 0.85 s of lost sound the clock tells the time "
+          "heard: %.3f s off at worst (%ld samples)", worst, samples);
+    CHECK(e.sound_jumps >= 1, "the clock followed the sound's jump (%ld)", e.sound_jumps);
+    printf("%s sound gap: %d packets lost; the clock %.3f s off the sound heard at worst "
+           "after it (%ld samples), %ld jumps followed\n",
+           failures == before ? "ok  " : "FAIL", SOUND_GAP_PACKETS, worst, samples,
+           e.sound_jumps);
+    picture_release(&cur);
+    engine_close(&e);
+}
+
+static void check_long_clips(bool clips)
+{
+    char mkv[256], ts[256];
+    snprintf(mkv, sizeof mkv, "%s/sync.mkv", LONG_DIR);
+    snprintf(ts, sizeof ts, "%s/sync.ts", LONG_DIR);
+    struct stat st;
+    bool have = stat(mkv, &st) == 0 && stat(ts, &st) == 0;
+    if (!have) {
+        /* With Kovalen's clips (its test run) the app's own are there too:
+         * missing then is a failure, not a skip. */
+        CHECK(!clips, "the long clips are in " LONG_DIR);
+        if (!clips)
+            printf("video selftest: no long clips in " LONG_DIR ": skipped\n");
+        return;
+    }
+    check_seek_back(mkv, "sync.mkv");
+    check_seek_back(ts, "sync.ts");
+    check_late_pictures(mkv);
+    check_sound_gap(mkv);
+}
+
+/* ------------------------------------------------------- 3c. the playlist */
+
+/* The person's list (playlist.c): adding, taking out, moving; an .m3u
+ * read with its hostile lines counted and left out; written and read
+ * back the same; the shuffled order a permutation with the video playing
+ * first. */
+static void check_playlist_parts(void)
+{
+    int before = failures;
+    struct playlist l = { 0 };
+    snprintf(l.folder, sizeof l.folder, "/disk/Videos");     /* a folder's list */
+    CHECK(playlist_add(&l, "/disk/Videos/A.mkv") == 0 && playlist_own(&l),
+          "adding makes the list the person's own");
+    CHECK(playlist_add(&l, "/disk/Videos/B.mp4") == 0 && playlist_add(&l, "/x/C.avi") == 0,
+          "three in the list");
+    CHECK(playlist_add(&l, "relative.mkv") == -EINVAL && playlist_add(&l, "/bad\nname") == -EINVAL &&
+          playlist_add(&l, "/dir/") == -EINVAL, "relative paths, control characters and folders "
+          "are refused");
+    CHECK(playlist_move(&l, 0, 2) == 0 && strcmp(playlist_name(&l, 2), "A.mkv") == 0 &&
+          strcmp(playlist_name(&l, 0), "B.mp4") == 0, "A moved to the end");
+    CHECK(playlist_remove(&l, 1) == 0 && l.count == 2 && strcmp(playlist_name(&l, 1), "A.mkv") == 0,
+          "C taken out");
+    CHECK(playlist_remove(&l, 2) == -EINVAL && playlist_move(&l, 0, 5) == -EINVAL,
+          "out of range is refused");
+    size_t size = 0;
+    char *text = playlist_m3u(&l, &size);
+    struct playlist back = { 0 };
+    struct m3u_report r;
+    CHECK(text != NULL && strncmp(text, "#EXTM3U\n", 8) == 0 &&
+          playlist_parse_m3u(text, size, "/", &back, &r) == 0 && back.count == 2 &&
+          strcmp(back.paths[0], l.paths[0]) == 0 && strcmp(back.paths[1], l.paths[1]) == 0,
+          "written and read back the same");
+    free(text);
+    static const char m3u[] =
+        "\xEF\xBB\xBF#EXTM3U\r\n#EXTINF:10,One\r\nSeason 1/E01.mkv\r\n"
+        "file:///disk/My%20Films/Two.mp4\nfile://localhost/disk/Three.mkv\n"
+        "http://example.com/stream.mkv\nrtsp://camera/live\nfile://otherhost/x.mkv\n"
+        "file:///nul%00here.mkv\n  # a comment\n\n/disk/Four.webm\n";
+    CHECK(playlist_parse_m3u(m3u, sizeof m3u - 1, "/disk/Shows", &back, &r) == 0 &&
+          back.count == 4 && r.added == 4 && r.network == 2 && r.unusable == 2,
+          "an .m3u: 4 videos, 2 on the network and 2 unusable left out (%zu, %zu, %zu, %zu)",
+          back.count, r.added, r.network, r.unusable);
+    if (back.count == 4)
+        CHECK(strcmp(back.paths[0], "/disk/Shows/Season 1/E01.mkv") == 0 &&
+              strcmp(back.paths[1], "/disk/My Films/Two.mp4") == 0 &&
+              strcmp(back.paths[2], "/disk/Three.mkv") == 0 &&
+              strcmp(back.paths[3], "/disk/Four.webm") == 0, "its paths: %s, %s, %s, %s",
+              back.paths[0], back.paths[1], back.paths[2], back.paths[3]);
+    static const char latin[] = "/disk/Caf\xe9.mkv\n";
+    CHECK(playlist_parse_m3u(latin, sizeof latin - 1, "/", &back, &r) == 0 && back.count == 1 &&
+          strcmp(back.paths[0], "/disk/Caf\xc3\xa9.mkv") == 0, "an old Latin-1 .m3u");
+    CHECK(playlist_parse_m3u(m3u, M3U_MAX + 1, "/", &back, &r) == -E2BIG, "too big: refused");
+    uint32_t order[10];
+    playlist_shuffle(10, 4, 1234, order);
+    unsigned seen = 0;
+    for (int i = 0; i < 10; i++)
+        seen |= 1u << order[i];
+    CHECK(order[0] == 4 && seen == 0x3FF, "the shuffle: a permutation, the playing one first");
+    playlist_free(&back);
+    playlist_free(&l);
+    printf("%s the playlist: add, take out, move, .m3u in and out, shuffle\n",
+           failures == before ? "ok  " : "FAIL");
 }
 
 /* ----------------------------------------------------- 3. subtitle tracks */
@@ -1456,6 +1733,8 @@ static void win_poke(kui_app *a)
     win_step(a);
 }
 static bool have_folder(void) { return player_playlist_at() >= 0; }
+static bool moving_from_start(void) { return player_position() >= 0.4 && player_position() < 1.9; }
+static bool near_end_playing(void) { return player_position() >= 1.7 && !player_ended(); }
 static bool past_two(void) { return player_position() >= 1.5 && player_position() < 3.5; }
 static bool near_one(void) { return player_position() >= 0.5 && player_position() < 2.0; }
 
@@ -1685,6 +1964,35 @@ static void check_window(const char *av)
     win_act(a, ui_dialog_child_id("ok"), KUI_SOURCE_PERSON);
     CHECK(ui_s.dialog == DIALOG_GOTO && ui_s.goto_problem[0], "a time past the end is refused");
     win_key(a, KUI_KEY_ESCAPE, 0);
+    /* Back from the end, and back again and again to the start (the
+     * owner, 28 December 2026: seeking back did not work properly). The
+     * end paused the engine; a seek back used to leave it so - one still
+     * picture, a clock that stood. */
+    if (player_paused())
+        win_key(a, KUI_KEY_SPACE, 0);
+    kui_act_value(kui_app_ui(a), ui_seek_id(), 17, KUI_SOURCE_PERSON, 0);
+    win_step(a);
+    CHECK(win_until(a, player_ended, WAIT_LIMIT_MS), "played to the end (%.2f)",
+          player_position());
+    win_key(a, KUI_KEY_LEFT, 0);
+    CHECK(!player_ended() && player_playing(), "Left at the end: playing again");
+    CHECK(win_until(a, moving_from_start, WAIT_LIMIT_MS), "and it plays on from the start "
+          "(%.2f s, %s)", player_position(), player_playing() ? "playing" : "not playing");
+    struct kui_msg step1 = { .size = sizeof step1, .msg = MSG_SETTING + SET_SEEK_STEP,
+                             .value = 1, .source = KUI_SOURCE_PERSON };
+    player_update(a, NULL, &step1, NULL);
+    kui_act_value(kui_app_ui(a), ui_seek_id(), 18, KUI_SOURCE_PERSON, 0);
+    win_step(a);
+    CHECK(win_until(a, near_end_playing, WAIT_LIMIT_MS), "at 1.8 s (%.2f)", player_position());
+    win_key(a, KUI_KEY_LEFT, 0);
+    win_key(a, KUI_KEY_LEFT, 0);            /* the second from where the first goes */
+    win_key(a, KUI_KEY_LEFT, 0);            /* past the start: at the start */
+    CHECK(win_until(a, near_start, WAIT_LIMIT_MS), "Left three times from 1.8 s: the start "
+          "(%.2f)", player_position());
+    CHECK(win_until(a, moving_from_start, WAIT_LIMIT_MS) && player_playing(),
+          "and on from there (%.2f)", player_position());
+    step1.value = 5;
+    player_update(a, NULL, &step1, NULL);
     r = win_act(a, ui_command_id(CMD_SETTINGS), KUI_SOURCE_AGENT);
     CHECK(r == -EACCES && ui_s.dialog == DIALOG_NONE, "an agent can't change the settings (%d)",
           r);
@@ -1694,14 +2002,52 @@ static void check_window(const char *av)
     long at = player_playlist_at();
     if (at >= 0 && (size_t)(at + 1) < player_playlist()->count) {
         char next[PLAYLIST_NAME_MAX];
-        snprintf(next, sizeof next, "%s", player_playlist()->names[at + 1]);
+        snprintf(next, sizeof next, "%s", playlist_name(player_playlist(), (size_t)at + 1));
         win_key(a, KUI_KEY_PAGE_DOWN, 0);
         CHECK(strcmp(base_name(player_path()), next) == 0, "Page Down: %s (not %s)",
               base_name(player_path()), next);
     }
     win_text(a, "p");
-    CHECK(ui_s.playlist_shown && win_meaning_has(a, "Videos in this folder"),
+    CHECK(ui_s.playlist_shown && win_meaning_has(a, "Playlist"),
           "P: the folder's videos at the side");
+    /* the person's own list: a row chosen (nothing plays), moved, taken
+     * out; clearing it asks, and only the person can */
+    const struct playlist *pl = player_playlist();
+    size_t had = pl->count;
+    if (had >= 2) {
+        struct kui_msg row = { .size = sizeof row, .msg = MSG_PLAYLIST_ITEM, .value = 0,
+                               .what = KUI_WHAT_PRESS, .source = KUI_SOURCE_PERSON };
+        char playing[VIDEO_PATH_MAX], first[PLAYLIST_PATH_MAX];
+        snprintf(playing, sizeof playing, "%s", player_path());
+        snprintf(first, sizeof first, "%s", pl->paths[0]);
+        player_update(a, NULL, &row, NULL);
+        win_step(a);                        /* the view again: Move down is enabled now */
+        CHECK(player_list_selected() == 0 && strcmp(player_path(), playing) == 0 &&
+              !playlist_own(pl), "a click chooses a row; nothing else plays");
+        win_key(a, KUI_KEY_DOWN, KUI_MOD_ALT);
+        CHECK(strcmp(pl->paths[1], first) == 0 && player_list_selected() == 1 && playlist_own(pl),
+              "Alt+Down moves it down, and the list is the person's own now");
+        win_key(a, KUI_KEY_DELETE, 0);
+        CHECK(pl->count == had - 1 && playlist_find(pl, first) < 0 &&
+              strcmp(player_path(), playing) == 0, "Delete takes it out of the list (%zu)",
+              pl->count);
+        CHECK(win_act(a, ui_command_id(CMD_PLAYLIST_CLEAR), KUI_SOURCE_AGENT) == -EACCES &&
+              ui_s.dialog == DIALOG_NONE, "an agent can't clear the list");
+        command_run(CMD_PLAYLIST_CLEAR, KUI_SOURCE_PERSON);
+        CHECK(ui_s.dialog == DIALOG_CLEAR_LIST && pl->count == had - 1, "Clear asks first");
+        struct kui_msg yes = { .size = sizeof yes, .msg = MSG_LIST_CLEAR_CONFIRM,
+                               .source = KUI_SOURCE_AGENT };
+        player_update(a, NULL, &yes, NULL);
+        CHECK(pl->count == had - 1, "an agent's yes is not the person's");
+        yes.source = KUI_SOURCE_PERSON;
+        player_update(a, NULL, &yes, NULL);
+        CHECK(pl->count == 0 && ui_s.dialog == DIALOG_NONE && player_playlist_at() < 0,
+              "the person's yes empties it");
+        CHECK(win_act(a, ui_command_id(CMD_SHUFFLE), KUI_SOURCE_AGENT) == 0 && player_shuffle(),
+              "an agent may shuffle");
+        win_act(a, ui_command_id(CMD_SHUFFLE), KUI_SOURCE_AGENT);
+        CHECK(!player_shuffle(), "and stop it");
+    }
     win_close(a);
 }
 
@@ -1710,6 +2056,82 @@ static void check_window(const char *av)
  * picture is looked at before the number here changes. */
 enum scene { SCENE_START, SCENE_RECENT, SCENE_MENU, SCENE_SETTINGS, SCENE_PAUSED,
              SCENE_EQUALIZER, SCENE_COUNT };
+
+/* The bar's icons drawn in the theme's ink (the owner's photo of 28
+ * December 2026: dim, dark-fringed icons on the dark theme, a hollow stop
+ * square on the light one - straight-alpha icons composited as
+ * premultiplied ones, and never inked by the theme). Inside each button's
+ * icon square every pixel must be a mix of the face under it and the ink
+ * the theme gives that button (the text colour; disabled: the disabled
+ * colour; the play button: on-accent over the accent), within rounding,
+ * and some pixels must be the ink itself: full white on dark, not grey. */
+static uint8_t chan(uint32_t c, int k) { return (uint8_t)(c >> (16 - 8 * k)); }
+
+static int ink_problems(const struct gfx_surface *s, struct gfx_rect r, uint32_t face,
+                        uint32_t ink, int *full)
+{
+    int bad = 0;
+    *full = 0;
+    for (int32_t y = r.y; y < r.y + r.h; y++)
+        for (int32_t x = r.x; x < r.x + r.w; x++) {
+            uint32_t p = s->pixels[(size_t)y * s->stride + x];
+            /* t: how far from the face to the ink, by the channel that
+             * moves most; then every channel must agree with that t */
+            int k0 = 0, span = 0;
+            for (int k = 0; k < 3; k++) {
+                int d = abs(chan(ink, k) - chan(face, k));
+                if (d > span) {
+                    span = d;
+                    k0 = k;
+                }
+            }
+            if (span < 16)
+                return -1;                      /* no contrast to tell them apart */
+            double t = (double)(chan(p, k0) - chan(face, k0)) / (chan(ink, k0) - chan(face, k0));
+            bool ok = t >= -0.02 && t <= 1.02;
+            for (int k = 0; k < 3 && ok; k++) {
+                double want = chan(face, k) + t * (chan(ink, k) - chan(face, k));
+                ok = fabs(chan(p, k) - want) <= 4.0;
+            }
+            if (!ok)
+                bad++;
+            if (t >= 0.98)
+                (*full)++;
+        }
+    return bad;
+}
+
+static void check_bar_ink(kui_app *a, const struct gfx_surface *s, bool dark)
+{
+    kui_ui *ui = kui_app_ui(a);
+    const struct kui_theme *th = kui_get_theme(ui);
+    uint32_t toolbar = kui_theme_color(th, KUI_C_TOOLBAR) | 0xFF000000u;
+    static const struct { const char *name; enum command c; } buttons[] = {
+        { "stop", CMD_STOP }, { "previous", CMD_PREVIOUS_VIDEO }, { "play", CMD_PLAY_PAUSE },
+        { "next", CMD_NEXT_VIDEO }, { "subtitles", CMD_NONE }, { "audio", CMD_NONE },
+        { "playlist", CMD_PLAYLIST }, { "more", CMD_NONE }, { "full", CMD_FULL_SCREEN },
+        { "mute", CMD_MUTE },
+    };
+    int32_t icon = kui_scaled(18, kui_scale(ui));
+    for (size_t i = 0; i < sizeof buttons / sizeof buttons[0]; i++) {
+        const char *name = buttons[i].name;
+        kui_id id = ui_bar_button_id(name);
+        struct gfx_rect r;
+        if (!kui_rect_of(ui, id, &r)) {
+            CHECK(false, "the bar's %s button is there (%s)", name, dark ? "dark" : "light");
+            continue;
+        }
+        bool play = strcmp(name, "play") == 0;
+        bool disabled = buttons[i].c != CMD_NONE && !command_enabled(buttons[i].c);
+        uint32_t face = play ? kui_theme_color(th, KUI_C_ACCENT) | 0xFF000000u : toolbar;
+        uint32_t ink = play ? kui_theme_color(th, KUI_C_ON_ACCENT)
+                     : kui_theme_color(th, disabled ? KUI_C_DISABLED : KUI_C_TEXT);
+        struct gfx_rect sq = { r.x + (r.w - icon) / 2, r.y + (r.h - icon) / 2, icon, icon };
+        int full = 0, bad = ink_problems(s, sq, face, ink | 0xFF000000u, &full);
+        CHECK(bad == 0 && full >= 4, "the %s button's icon is in the %s theme's ink: %d pixels "
+              "off it, %d of the ink itself", name, dark ? "dark" : "light", bad, full);
+    }
+}
 
 static int scene(const char *av, enum scene which, bool dark, struct gfx_surface *out)
 {
@@ -1760,6 +2182,8 @@ static int scene(const char *av, enum scene which, bool dark, struct gfx_surface
     int r = gfx_surface_alloc(out, WIN_W, WIN_H);
     if (r == 0)
         kui_paint(kui_app_ui(a), out, true);
+    if (r == 0 && which == SCENE_PAUSED)
+        check_bar_ink(a, out, dark);
     win_close(a);
     return r;
 }
@@ -1767,12 +2191,12 @@ static int scene(const char *av, enum scene which, bool dark, struct gfx_surface
 static void check_pictures(const char *av, bool clips)
 {
     static const struct { const char *name; uint64_t dark, light; } scenes[SCENE_COUNT] = {
-        [SCENE_START]    = { "start",    0xbe7eb54e4c9ede01ull, 0x388c2fa66c602ab3ull },
-        [SCENE_RECENT]   = { "recent",   0x4077747a8fb87c1bull, 0x70cec5f1e71dbdbfull },
-        [SCENE_MENU]     = { "menu",     0xc0b18d5072231b0eull, 0x07615e8399ac2501ull },
-        [SCENE_SETTINGS] = { "settings", 0x0e362b2c7c894045ull, 0xfee801abf85e18f0ull },
-        [SCENE_PAUSED]   = { "paused",   0xb4003d5999844591ull, 0xf7b506766bfce81dull },
-        [SCENE_EQUALIZER] = { "equalizer", 0x99b5ce1a84bc1356ull, 0x2aadd1185a8a31feull },
+        [SCENE_START]    = { "start",    0x6e87013156dbb532ull, 0x4366fe0ccfe17483ull },
+        [SCENE_RECENT]   = { "recent",   0x81d651fb2acde6acull, 0xc779c3296579cc6full },
+        [SCENE_MENU]     = { "menu",     0x88e3991db44c19e4ull, 0x612865592fa9a0bfull },
+        [SCENE_SETTINGS] = { "settings", 0x541b613b409187f9ull, 0xec3c83e39eb6d314ull },
+        [SCENE_PAUSED]   = { "paused",   0x27734bcd2f1f2bdfull, 0x7c5ec485272f921bull },
+        [SCENE_EQUALIZER] = { "equalizer", 0xb9482421f6965ca0ull, 0xeb3cf942b0aa8d64ull },
     };
     for (int i = 0; i < SCENE_COUNT; i++) {
         if (i == SCENE_PAUSED && !clips)
@@ -1820,6 +2244,7 @@ int video_selftest(int argc, char **argv)
     check_subtitle_parsing();
     check_speed_parts();
     check_resume_key();
+    check_playlist_parts();
     check_chooser_request();
     check_bitmap_subtitles();
 
@@ -1848,6 +2273,8 @@ int video_selftest(int argc, char **argv)
         check_external_srt(av);
         check_damaged(bad);
     }
+    check_long_clips(list != NULL);
+    fflush(stdout);
     check_equalizer();
     check_stops(av, list != NULL);
     fflush(stdout);

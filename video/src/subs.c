@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "video.h"
 
@@ -230,6 +231,11 @@ static char *latin1_to_utf8(const char *s, size_t n)
     }
     out[o] = '\0';
     return out;
+}
+
+char *sub_latin1_to_utf8(const char *s, size_t n)
+{
+    return latin1_to_utf8(s, n);
 }
 
 /* ---------------------------------------------------------- the styling */
@@ -501,6 +507,186 @@ long sub_parse_srt(struct sub_list *l, const char *data, size_t size, bool *lati
     if (l->count > 1)
         qsort(l->items, l->count, sizeof *l->items, by_start);
     return added;
+}
+
+/* ------------------------------------------------------- ASS / SSA files */
+
+/* An ASS time, "H:MM:SS.cc" (hours any length up to 5 digits). */
+static bool ass_time(const char *s, size_t n, double *out)
+{
+    unsigned h = 0, m = 0, sec = 0, cs = 0, digits = 0;
+    size_t i = 0;
+    while (i < n && s[i] == ' ')
+        i++;
+    for (; i < n && s[i] >= '0' && s[i] <= '9'; i++)
+        if (++digits > 5)
+            return false;
+        else
+            h = h * 10 + (unsigned)(s[i] - '0');
+    if (digits == 0 || i >= n || s[i++] != ':')
+        return false;
+    if (i + 2 > n || s[i] < '0' || s[i] > '5' || s[i + 1] < '0' || s[i + 1] > '9')
+        return false;
+    m = (unsigned)(s[i] - '0') * 10 + (unsigned)(s[i + 1] - '0');
+    i += 2;
+    if (i >= n || s[i++] != ':')
+        return false;
+    if (i + 2 > n || s[i] < '0' || s[i] > '5' || s[i + 1] < '0' || s[i + 1] > '9')
+        return false;
+    sec = (unsigned)(s[i] - '0') * 10 + (unsigned)(s[i + 1] - '0');
+    i += 2;
+    if (i < n && (s[i] == '.' || s[i] == ',')) {
+        i++;
+        unsigned scale = 100;
+        for (; i < n && s[i] >= '0' && s[i] <= '9'; i++) {
+            if (scale >= 1)                 /* hundredths; more digits are dropped */
+                cs += (unsigned)(s[i] - '0') * scale / 10;
+            scale /= 10;
+        }
+    }
+    while (i < n && s[i] == ' ')
+        i++;
+    if (i != n)
+        return false;
+    *out = h * 3600.0 + m * 60.0 + sec + cs / 100.0;
+    return true;
+}
+
+/* The field of `line` at `index` (comma separated; the last, `last`,
+ * takes the rest, commas and all). */
+static bool ass_field(const char *line, size_t n, int index, bool last, const char **out,
+                      size_t *out_n)
+{
+    size_t at = 0;
+    for (int f = 0; f < index; f++) {
+        const char *comma = memchr(line + at, ',', n - at);
+        if (comma == NULL)
+            return false;
+        at = (size_t)(comma - line) + 1;
+    }
+    const char *comma = last ? NULL : memchr(line + at, ',', n - at);
+    *out = line + at;
+    *out_n = comma ? (size_t)(comma - (line + at)) : n - at;
+    return true;
+}
+
+static bool starts_with_word(const char *line, size_t n, const char *word)
+{
+    size_t w = strlen(word);
+    return n >= w && strncasecmp(line, word, w) == 0;
+}
+
+long sub_parse_ass(struct sub_list *l, const char *data, size_t size, bool *latin1)
+{
+    if (size >= 3 && memcmp(data, "\xEF\xBB\xBF", 3) == 0) {
+        data += 3;
+        size -= 3;
+    }
+    bool is_latin1 = !sub_utf8_valid(data, size);
+    if (latin1 != NULL)
+        *latin1 = is_latin1;
+    char *owned = is_latin1 ? latin1_to_utf8(data, size) : NULL;
+    if (is_latin1) {
+        if (owned == NULL)
+            return -1;
+        data = owned;
+        size = strlen(owned);
+    }
+    char *clean = malloc(VIDEO_TEXT_MAX);
+    if (clean == NULL) {
+        free(owned);
+        return -1;
+    }
+    /* The [Events] Format line names the fields; without one, ASS's own
+     * (SSA's has Marked where ASS has Layer: the same places). */
+    int start_at = 1, end_at = 2, text_at = 9;
+    bool events = false;
+    long added = 0;
+    size_t at = 0;
+    while (at < size) {
+        const char *line = data + at;
+        const char *nl = memchr(line, '\n', size - at);
+        size_t n = nl ? (size_t)(nl - line) : size - at;
+        at += n + (nl ? 1 : 0);
+        if (n > 0 && line[n - 1] == '\r')
+            n--;
+        if (n > 0 && line[0] == '[') {
+            events = starts_with_word(line, n, "[Events]");
+            continue;
+        }
+        if (!events)
+            continue;
+        if (starts_with_word(line, n, "Format:")) {
+            int f = 0, s_at = -1, e_at = -1, t_at = -1;
+            size_t i = 7;
+            while (i <= n && f < 32) {
+                const char *comma = memchr(line + i, ',', n - i);
+                size_t len = comma ? (size_t)(comma - (line + i)) : n - i;
+                const char *name = line + i;
+                while (len > 0 && *name == ' ') {
+                    name++;
+                    len--;
+                }
+                while (len > 0 && name[len - 1] == ' ')
+                    len--;
+                if (len == 5 && strncasecmp(name, "Start", 5) == 0)
+                    s_at = f;
+                else if (len == 3 && strncasecmp(name, "End", 3) == 0)
+                    e_at = f;
+                else if (len == 4 && strncasecmp(name, "Text", 4) == 0)
+                    t_at = f;
+                f++;
+                if (comma == NULL)
+                    break;
+                i = (size_t)(comma - line) + 1;
+            }
+            /* Text is the last field by the format's rule; else ignored */
+            if (s_at >= 0 && e_at >= 0 && t_at == f - 1) {
+                start_at = s_at;
+                end_at = e_at;
+                text_at = t_at;
+            }
+            continue;
+        }
+        if (!starts_with_word(line, n, "Dialogue:"))
+            continue;                       /* Comment:, Style: and the rest */
+        const char *body = line + 9;
+        size_t bn = n - 9;
+        const char *f;
+        size_t fn;
+        double start, end;
+        if (!ass_field(body, bn, start_at, false, &f, &fn) || !ass_time(f, fn, &start) ||
+            !ass_field(body, bn, end_at, false, &f, &fn) || !ass_time(f, fn, &end) ||
+            !ass_field(body, bn, text_at, true, &f, &fn))
+            continue;
+        if (fn >= VIDEO_TEXT_MAX * 4)
+            fn = VIDEO_TEXT_MAX * 4;        /* clean_text cuts at VIDEO_TEXT_MAX anyway */
+        clean_text(f, fn, true, clean, VIDEO_TEXT_MAX);
+        if (clean[0] != '\0' && end > start && l->count < SRT_CUES_MAX &&
+            sub_list_append(l, start, end, clean))
+            added++;
+    }
+    free(clean);
+    free(owned);
+    if (l->count > 1)
+        qsort(l->items, l->count, sizeof *l->items, by_start);
+    return added;
+}
+
+bool sub_is_ass(const char *data, size_t size)
+{
+    size_t look = size < 4096 ? size : 4096;
+    for (size_t i = 0; i + 13 <= look; i++)
+        if (data[i] == '[' && (strncasecmp(data + i, "[Script Info]", 13) == 0 ||
+                               strncasecmp(data + i, "[Events]", 8) == 0))
+            return true;
+    return false;
+}
+
+long sub_parse_file(struct sub_list *l, const char *data, size_t size, bool *latin1)
+{
+    return sub_is_ass(data, size) ? sub_parse_ass(l, data, size, latin1)
+                                  : sub_parse_srt(l, data, size, latin1);
 }
 
 long sub_load_srt(struct sub_list *l, const char *path, bool *latin1)

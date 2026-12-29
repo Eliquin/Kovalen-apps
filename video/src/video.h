@@ -94,6 +94,15 @@ size_t sub_list_text_at(const struct sub_list *l, double t, char *out, size_t si
 long sub_load_srt(struct sub_list *l, const char *path, bool *latin1);
 /* The same from memory (the self-test). */
 long sub_parse_srt(struct sub_list *l, const char *data, size_t size, bool *latin1);
+/* An ASS / SSA file's subtitles: its [Events] Dialogue lines, by its
+ * Format line (or ASS's own), the styling taken out (the text is shown in
+ * the player's own style: positions, karaoke and effects are not drawn).
+ * Same encodings and bounds as SRT. The number read, or -1. */
+long sub_parse_ass(struct sub_list *l, const char *data, size_t size, bool *latin1);
+/* Is it ASS / SSA ([Script Info] or [Events] near the start)? */
+bool sub_is_ass(const char *data, size_t size);
+/* Either, by what the text is (not by its name). */
+long sub_parse_file(struct sub_list *l, const char *data, size_t size, bool *latin1);
 /* "FILE.srt" beside "FILE.mkv": into out; false when the name has no
  * room. */
 bool sub_sidecar_path(const char *video, char *out, size_t size);
@@ -111,6 +120,8 @@ void video_text_fix(char *s, bool keep_newlines);
 /* Valid UTF-8 (RFC 3629: no overlong forms, surrogates or code points past
  * U+10FFFF)? */
 bool sub_utf8_valid(const char *s, size_t n);
+/* Latin-1 to UTF-8: a new string (malloc'd, NUL-ended), NULL without memory. */
+char *sub_latin1_to_utf8(const char *s, size_t n);
 
 /* bitmap.c: picture subtitles (PGS, DVD; K340). A subtitle is up to
  * VIDEO_BITMAP_RECTS paletted rectangles on a canvas (PGS: the film's
@@ -287,7 +298,27 @@ enum engine_stop {
  * packets read, every read fails (FAULT_READ), a packet can't be
  * allocated (FAULT_MEMORY), or every packet fails to decode
  * (FAULT_DECODE). */
-enum engine_fault { FAULT_NONE, FAULT_READ, FAULT_MEMORY, FAULT_DECODE };
+/* FAULT_SLOW_VIDEO: the video decoder stalls for SLOW_STALL_MS at packet
+ * fault_after, then takes most of a picture's time for each one it is
+ * given - a decoder that only just keeps up (a large film on a busy
+ * machine), which never catches up on its own. */
+/* FAULT_SOUND_GAP: SOUND_GAP_PACKETS sound packets from fault_after are
+ * lost (never decoded), as a damaged stretch of a file loses them. */
+enum engine_fault { FAULT_NONE, FAULT_READ, FAULT_MEMORY, FAULT_DECODE, FAULT_SLOW_VIDEO,
+                    FAULT_SOUND_GAP };
+#define SOUND_GAP_PACKETS 40
+#define SOUND_LOG_MAX     256           /* the self-test's record of sound written */
+struct sound_mark { uint64_t frame; double pts, speed; };
+#define SLOW_STALL_MS     2500
+#define SLOW_COST         0.85          /* of a picture's time, per packet after it */
+
+/* The late pictures (engine.c, video_main): how far behind the clock the
+ * decoded pictures may fall before the decoder lightens its work. */
+#define LATE_LIGHTEN      0.08          /* s: skip the pictures nothing refers to   */
+#define LATE_TO_KEY       0.40          /* s: skip to the next keyframe            */
+#define LATE_BACK         0.02          /* s: within this, the full work again     */
+#define KEY_GAP_MAX       10.0          /* s: keyframes further apart: never skip  */
+#define SOUND_JUMP        0.15          /* s: the sound's times jump: the clock follows */
 
 /* ------------------------------------------------------------ equaliser */
 
@@ -405,6 +436,21 @@ struct engine {
     bool             read_eof, video_eof, audio_eof;
     bool             seek_failed;       /* the last seek didn't work                */
     long             decoded, dropped, decode_errors;
+    /* Where the pictures are due: engine_pick's clock at due_ns, for
+     * due_serial (due_valid false while paused or before the first). The
+     * video thread measures its lateness against it. */
+    bool             due_valid;
+    double           due_clock;
+    uint64_t         due_ns;
+    int              due_serial;
+    /* The late policy's work: packets skipped on the way to a keyframe,
+     * the skips, and the time it spent lightened (s), for Properties and
+     * the tests. */
+    long             late_packets, key_skips;
+    double           lightened;
+    long             sound_jumps;       /* times the clock followed a jump (above)  */
+    struct sound_mark sound_log[SOUND_LOG_MAX];  /* with a fault only (self-test)   */
+    unsigned long    sound_log_at;
     /* Why it stopped early (STOP_NONE: it didn't), and a sentence for the
      * person; cleared by a seek, which tries again. */
     enum engine_stop stop;

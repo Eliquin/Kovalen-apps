@@ -49,8 +49,27 @@ $(BUILD)/video.kapp: $(VIDEO_PROGRAM) video/app.conf video/video.conf video/make
 video: $(BUILD)/video.kapp
 	@ls -l $<
 
-test-video: $(BUILD)/video.kapp
-	$(call test-run,video)
+# The long clips for the seek and sync checks (selftest.c, 3b): 14 s of
+# H.264 and AAC, a keyframe every second, as Matroska and as an MPEG
+# transport stream, made with the build machine's ffmpeg (test data only,
+# never in the package or in git; Kovalen's test runner puts them in
+# Kovalen/extapps beside the .kapp). Without ffmpeg the run stops: the
+# checks need them.
+VIDEO_LONG := $(BUILD)/video-test/sync.mkv $(BUILD)/video-test/sync.ts
+VIDEO_LONG_ARGS := -hide_banner -loglevel error -y \
+	-f lavfi -i testsrc2=size=320x240:rate=25:duration=14 \
+	-f lavfi -i sine=frequency=440:sample_rate=48000:duration=14 \
+	-c:v libx264 -preset veryfast -g 25 -keyint_min 25 -sc_threshold 0 -bf 2 -pix_fmt yuv420p \
+	-c:a aac -b:a 96k -ac 2
+
+$(BUILD)/video-test/sync.%:
+	@mkdir -p $(dir $@)
+	@command -v ffmpeg >/dev/null || { echo "video: ffmpeg is needed for the test's clips"; exit 1; }
+	ffmpeg $(VIDEO_LONG_ARGS) $@
+
+test-video: $(BUILD)/video.kapp $(VIDEO_LONG)
+	$(MAKE) --no-print-directory -C $(KOVALEN) test-one KTEST=app_packages \
+	    TEST_KAPPS="$(HERE)/$(BUILD)/video.kapp $(addprefix $(HERE)/,$(VIDEO_LONG))"
 
 # -----------------------------------------------------------------------------
 # Host fuzzing of the player's text from outside (video/fuzz/fuzz_text.c):
@@ -65,7 +84,8 @@ test-video: $(BUILD)/video.kapp
 #
 # Seeds are written by make (nothing binary in git): the first byte picks
 # the target (0 .srt, 1 ASS text, 2 plain text, 3 file names, 4 a time,
-# 5 the clean-up of outside text shown: titles, languages, chapters).
+# 5 the clean-up of outside text shown: titles, languages, chapters,
+# 6 an .m3u playlist).
 # Crashes land in build/fuzz/crashes/video-text; replay one by giving it
 # to build/fuzz/fuzz-video-text as an argument.
 # -----------------------------------------------------------------------------
@@ -98,6 +118,7 @@ $(FUZZ_VIDEO_SEED)/.made: video/video.mk
 	@printf '\0001\n00:00:01,000 --> 00:00:02,500\n<i>Hello</i> {\\an8}there\n\n2\n00:00:03.000 --> 00:00:04,000\r\nTwo\r\nlines\r\n\r\n' > $(dir $@)srt-utf8
 	@printf '\000\357\273\2771\n01:02:03,4 --> 01:02:04,56789\nSch\366n, caf\351\n\n' > $(dir $@)srt-latin1-bom
 	@printf '\000999999:59:59,999 --> 00:00:00,000\n\n-->\n\n00:61:00,000 --> 1:2:3\nx\n' > $(dir $@)srt-odd
+	@printf '\000[Script Info]\nScriptType: v4.00+\n[Events]\nFormat: Layer, Start, End, Style, Text\nDialogue: 0,0:00:01.50,0:00:03.00,Default,{\\i1}Hi,{\\b1} there\\Nnext\nComment: 0,0:00:00.00,0:00:01.00,x,no\nDialogue: 0,99999:59:59.999,1:2:3,,bad\n' > $(dir $@)ass-file
 	@printf '\0010,0,Default,,0,0,0,,{\\i1}Hi{\\i0}\\Nnext line\\hspace' > $(dir $@)ass
 	@printf '\002<b>bold</b> & <font color="red">red</font>\nline' > $(dir $@)plain
 	@printf '\003/home/kovi/Videos/Episode 10.mkv' > $(dir $@)name
@@ -106,6 +127,8 @@ $(FUZZ_VIDEO_SEED)/.made: video/video.mk
 	@printf '\004 90s' > $(dir $@)time-s
 	@printf '\0041e308:1e308:5' > $(dir $@)time-huge
 	@printf '\005Title\001\177 caf\303\251 \300\257 \355\240\200 \364\220\200\200 cut\342\202' > $(dir $@)fix
+	@printf '\006#EXTM3U\n#EXTINF:12,One\nSeason 1/E01.mkv\r\n/disk/Films/Two.mp4\nfile:///disk/My%%20Films/Three.mkv\nhttp://example.com/a.mkv\n\n# c\n' > $(dir $@)m3u
+	@printf '\006\357\273\277C:\\Videos\\x.avi\nfile://otherhost/x.mkv\nfile:///x%%00y\nrtsp://h/s\n/caf\351.mkv\n' > $(dir $@)m3u-odd
 	@touch $@
 
 fuzz-video-quick: $(FUZZ_VIDEO_BIN) $(FUZZ_VIDEO_SEED)/.made
