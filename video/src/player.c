@@ -23,6 +23,7 @@
  * files were stopped ([resume], resume.c's keys: a film moved or renamed
  * goes on); the recent files ([recent], for File > Recent and the start
  * page); the settings dialog's choices ([player], [subtitles], [video]);
+ * View's menu bar, bottom bar and playlist ([view]);
  * shuffle and repeat ([playlist]); the person's own playlist in
  * /config/video-playlist.m3u8.
  * Nothing of the person's goes anywhere else: the player has no network,
@@ -72,7 +73,7 @@
 #define PROBE_FILE   PROBE_DIR "/probe"
 #define ANSWER_FILE  PROBE_DIR "/answer"
 
-struct ui_state ui_s = { .menu_open = MENU_NONE };
+struct ui_state ui_s = { .menu_open = MENU_NONE, .menu_bar_shown = true, .bottom_bar_shown = true };
 
 /* A task's data (kui_task_start): the worker's alone until its message. */
 struct folder_job { char folder[VIDEO_PATH_MAX]; struct playlist list; };
@@ -316,6 +317,8 @@ static void test_settings(void)
     snprintf(p.scaler, sizeof p.scaler, "bilinear");
     p.recent_count = 0;
     memset(&p.eq, 0, sizeof p.eq);
+    ui_s.menu_bar_shown = ui_s.bottom_bar_shown = true;
+    ui_s.playlist_shown = false;
 }
 
 static void load_settings(void)
@@ -346,6 +349,9 @@ static void load_settings(void)
     eq_clamp(&p.eq);
     const char *scaler = settings_get_string(s, "video", "scaler", "bilinear");
     snprintf(p.scaler, sizeof p.scaler, "%s", scaler_flags_for(scaler) > 0 ? scaler : "bilinear");
+    ui_s.menu_bar_shown = settings_get_bool(s, "view", "menu_bar", true);
+    ui_s.bottom_bar_shown = settings_get_bool(s, "view", "bottom_bar", true);
+    ui_s.playlist_shown = settings_get_bool(s, "view", "playlist", false);
     /* recent files: three lists of the same length (a broken file: the
      * shortest decides; nonsense numbers read as 0) */
     const char *files[RECENT_MAX], *pos[RECENT_MAX], *len[RECENT_MAX];
@@ -488,6 +494,21 @@ static void save_settings(void)
 
 /* ----------------------------------------------------------- the window */
 
+/* View's choices, kept at once (as the Settings dialog's are): the menu
+ * bar, the bottom bar, the playlist. Only the person's own: an agent may
+ * show the playlist for a moment, but what the window looks like next
+ * time is the person's. */
+static void save_view(enum kui_source source)
+{
+    if (p.prefs == NULL || p.test || source == KUI_SOURCE_AGENT)
+        return;
+    settings_set_bool(p.prefs, "view", "menu_bar", ui_s.menu_bar_shown);
+    settings_set_bool(p.prefs, "view", "bottom_bar", ui_s.bottom_bar_shown);
+    settings_set_bool(p.prefs, "view", "playlist", ui_s.playlist_shown);
+    if (settings_dirty(p.prefs))
+        settings_save(p.prefs);
+}
+
 /* The window's size for the next start (not a full screen's). */
 static void remember_window(void)
 {
@@ -584,10 +605,13 @@ static void open_file(const char *path)
             p.key[0] = '\0';
         double at = p.test || !p.resume_on ? 0 : resume_position(path, p.key);
         if (at >= RESUME_MIN_S && (e->duration <= 0 || at < e->duration - RESUME_MIN_S)) {
-            engine_seek(e, at);
+            /* from the keyframe just before (engine.c, near_keyframe): the
+             * picture and the sound at once, a few seconds before where
+             * it was stopped */
+            engine_seek_near(e, at);
             char t[24];
             format_time(at, false, t, sizeof t);
-            osd("Going on from %s (Home: from the start)", t);
+            osd("Going on from about %s (Home: from the start)", t);
         }
         frames_on(true);
         touch_recent();
@@ -1565,6 +1589,8 @@ bool command_person_only(enum command c)
     /* the person's files, the window and the screen */
     case CMD_OPEN: case CMD_OPEN_SUBTITLES: case CMD_CLOSE: case CMD_SNAPSHOT: case CMD_EXIT:
     case CMD_FULL_SCREEN: case CMD_LEAVE_FULL_SCREEN:
+    /* the window's layout, kept for the next start */
+    case CMD_MENU_BAR: case CMD_BOTTOM_BAR:
     /* the person's settings and history */
     case CMD_SETTINGS: case CMD_CLEAR_HISTORY:
     /* the person's files again (the chooser) and their whole list */
@@ -1589,6 +1615,7 @@ bool command_enabled(enum command c)
     switch (c) {
     case CMD_OPEN: case CMD_SETTINGS: case CMD_SHORTCUTS: case CMD_ABOUT: case CMD_EXIT:
     case CMD_PLAYLIST: case CMD_ALWAYS_CONTROLS: case CMD_FULL_SCREEN: case CMD_EQUALIZER:
+    case CMD_MENU_BAR: case CMD_BOTTOM_BAR:
     case CMD_LEAVE_FULL_SCREEN:
         return true;
     case CMD_CLEAR_HISTORY:
@@ -1657,6 +1684,8 @@ bool command_checked(enum command c)
     case CMD_MUTE:            return p.muted;
     case CMD_PLAYLIST:        return ui_s.playlist_shown;
     case CMD_ALWAYS_CONTROLS: return ui_s.always_controls;
+    case CMD_MENU_BAR:        return ui_s.menu_bar_shown;
+    case CMD_BOTTOM_BAR:      return ui_s.bottom_bar_shown;
     case CMD_FULL_SCREEN:     return ui_s.full_screen;
     case CMD_FIT:             return p.fit == FIT_FIT;
     case CMD_FILL:            return p.fit == FIT_FILL;
@@ -1825,7 +1854,29 @@ void command_run(enum command c, enum kui_source source)
     case CMD_ASPECT_21_9:       p.aspect = ASPECT_21_9; osd("Shape: 21:9 (2.39)"); break;
     case CMD_ROTATE_RIGHT:      p.rotation = (p.rotation + 90) % 360; osd("Turned right"); break;
     case CMD_ROTATE_LEFT:       p.rotation = (p.rotation + 270) % 360; osd("Turned left"); break;
-    case CMD_PLAYLIST:          ui_s.playlist_shown = !ui_s.playlist_shown; break;
+    case CMD_PLAYLIST:
+        ui_s.playlist_shown = !ui_s.playlist_shown;
+        save_view(source);
+        break;
+    case CMD_MENU_BAR:
+        ui_s.menu_bar_shown = !ui_s.menu_bar_shown;
+        ui_s.menu_peek = false;
+        if (!ui_s.menu_bar_shown && ui_s.menu_open >= 0 && ui_s.menu_open < MENU_COUNT &&
+            !ui_s.menu_from_bar)
+            ui_s.menu_open = MENU_NONE;     /* its menu goes with it */
+        if (!ui_s.menu_bar_shown)
+            osd("Menu bar hidden: F10 or Alt shows it, Ctrl+M brings it back");
+        save_view(source);
+        break;
+    case CMD_BOTTOM_BAR:
+        ui_s.bottom_bar_shown = !ui_s.bottom_bar_shown;
+        if (!ui_s.bottom_bar_shown && ui_s.menu_from_bar)
+            ui_s.menu_open = MENU_NONE;     /* a menu above one of its buttons */
+        if (!ui_s.bottom_bar_shown)
+            osd("Bottom bar hidden: Ctrl+B or the right-click menu brings it back");
+        picture_changed();                  /* the subtitles' place in full screen */
+        save_view(source);
+        break;
     case CMD_ALWAYS_CONTROLS:   ui_s.always_controls = !ui_s.always_controls; break;
     case CMD_SETTINGS:          ui_s.dialog = DIALOG_SETTINGS; break;
     case CMD_EQUALIZER:         ui_s.dialog = DIALOG_EQUALIZER; break;
@@ -2194,15 +2245,16 @@ static void on_picture(const struct kui_msg *m)
                                    m->x < ui_s.picture_w;
         break;
     case KUI_WHAT_DOWN:
+        /* A double-click with the left button plays or pauses (the owner,
+         * 29 December 2026; full screen stays on F11, F, its button and
+         * the menus). A single click does nothing but bring the controls
+         * back, so the first click of a double-click starts nothing the
+         * second would have to undo: no flicker of a pause. */
         ui_s.motion_ms = now_ms();
-        if (m->last == 2 && m->source == KUI_SOURCE_PERSON)
-            set_full_screen(!ui_s.full_screen);
+        if (m->last == 2 && m->button <= 1 && p.loaded)
+            command_run(CMD_PLAY_PAUSE, (enum kui_source)m->source);
         break;
     case KUI_WHAT_UP:
-        /* A click: play / pause. A double-click is two of them and full
-         * screen between, so the film plays on as it did. */
-        if (m->value == 1 && p.loaded)
-            command_run(CMD_PLAY_PAUSE, (enum kui_source)m->source);
         break;
     case KUI_WHAT_WHEEL:
         if (m->modifiers & KUI_MOD_CTRL)
@@ -2216,6 +2268,7 @@ static void on_picture(const struct kui_msg *m)
         ui_s.menu_open = MENU_POPUP;
         ui_s.menu_from_bar = false;
         ui_s.menu_generation++;
+        ui_s.popup_view_open = false;
         ui_s.popup_x = m->x;
         ui_s.popup_y = m->y;
         break;
@@ -2232,6 +2285,62 @@ static void on_picture(const struct kui_msg *m)
     }
 }
 
+/* The menu bar while it is hidden: kui found no bar for F10, Alt or
+ * Alt+letter, so they come here. The bar shows for a moment with the
+ * keyboard on it (Alt+letter: that menu open), as a hidden menu bar does
+ * on Windows; it hides again when the keyboard leaves it (peek_end). */
+static void menu_bar_peek(const struct kui_msg *m)
+{
+    if (ui_s.menu_bar_shown || ui_s.full_screen || ui_s.dialog != DIALOG_NONE)
+        return;
+    int which = -1;
+    if ((m->value == KUI_KEY_F10 || m->value == KUI_KEY_ALT) && m->last == 0) {
+        which = MENU_FILE;
+    } else if (m->last == KUI_MOD_ALT && m->value >= 'a' && m->value <= 'z') {
+        for (int i = 0; i < MENU_COUNT && which < 0; i++) {
+            const char *amp = strchr(menu_titles[i], '&');
+            if (amp != NULL && (amp[1] | 0x20) == (char)m->value)
+                which = i;
+        }
+        if (which < 0)
+            return;
+        ui_s.menu_open = which;             /* Alt+letter opens its menu */
+        ui_s.menu_from_bar = false;
+        ui_s.popup_view_open = false;
+        ui_s.menu_generation++;
+    } else {
+        return;
+    }
+    ui_s.menu_peek = true;
+    ui_s.peek_fresh = true;
+    (void)kui_focus_soon(kui_app_ui(ui_s.kui), ui_menu_title_id(which));
+}
+
+/* After each message: a peeking menu bar hides again once no menu of it
+ * is open and the keyboard is not on one of its titles (Esc, a click
+ * elsewhere, a command chosen and its menu gone). */
+static void peek_end(void)
+{
+    if (!ui_s.menu_peek)
+        return;
+    if (ui_s.menu_bar_shown || ui_s.full_screen) {
+        ui_s.menu_peek = ui_s.peek_fresh = false;
+        return;
+    }
+    /* Several messages can be handled before the next frame is described
+     * (the key, the tick, the frame clock): until the bar has been in a
+     * frame, the keyboard can't be on it yet. */
+    if (ui_s.peek_fresh)
+        return;
+    if (ui_s.menu_open >= 0 && ui_s.menu_open < MENU_COUNT && !ui_s.menu_from_bar)
+        return;
+    kui_id f = kui_focused(kui_app_ui(ui_s.kui));
+    for (int i = 0; i < MENU_COUNT; i++)
+        if (f != 0 && f == ui_menu_title_id(i))
+            return;
+    ui_s.menu_peek = false;
+}
+
 /* Keys nothing else took: the letters a player has (typed text), Esc. */
 static void on_keys(const struct kui_msg *m)
 {
@@ -2239,9 +2348,13 @@ static void on_keys(const struct kui_msg *m)
         if (m->value == KUI_KEY_ESCAPE && m->last == 0) {
             if (ui_s.full_screen)
                 command_run(CMD_LEAVE_FULL_SCREEN, (enum kui_source)m->source);
-            else if (ui_s.playlist_shown)
+            else if (ui_s.playlist_shown) {
                 ui_s.playlist_shown = false;
+                save_view((enum kui_source)m->source);
+            }
+            return;
         }
+        menu_bar_peek(m);
         return;
     }
     if (m->what != KUI_WHAT_TEXT || m->text_len != 1)
@@ -2314,6 +2427,7 @@ void player_reset(void)
     p.playlist_at = -1;
     memset(&ui_s, 0, sizeof ui_s);
     ui_s.menu_open = MENU_NONE;
+    ui_s.menu_bar_shown = ui_s.bottom_bar_shown = true;
 }
 
 void player_test_recent(const struct recent *list, size_t n)
@@ -2461,12 +2575,22 @@ void player_update(kui_app *app, void *state, const struct kui_msg *m, void *use
             ui_s.menu_open = (int)m->value;
             ui_s.menu_from_bar = true;
             ui_s.menu_generation++;
+            ui_s.popup_view_open = false;
             shown_again();
         }
         break;
     case MSG_MENU_CLOSE:
         ui_s.menu_open = MENU_NONE;
         ui_s.menu_generation++;
+        break;
+    case MSG_POPUP_VIEW:
+        /* the right-click menu's View: its submenu (a press, Right, or
+         * the pointer resting on it) */
+        if (ui_s.menu_open == MENU_POPUP || ui_s.menu_open == MENU_MORE)
+            ui_s.popup_view_open = true;
+        break;
+    case MSG_POPUP_VIEW_CLOSE:
+        ui_s.popup_view_open = false;
         break;
     case MSG_CHOSEN:    chosen(m); break;
     case MSG_DROP:      dropped(m); break;
@@ -2533,4 +2657,8 @@ void player_update(kui_app *app, void *state, const struct kui_msg *m, void *use
             equalizer_message(m);
         break;
     }
+    /* the View submenu lives only with the right-click (or More) menu */
+    if (ui_s.menu_open != MENU_POPUP && ui_s.menu_open != MENU_MORE)
+        ui_s.popup_view_open = false;
+    peek_end();
 }

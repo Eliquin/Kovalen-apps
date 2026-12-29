@@ -699,6 +699,131 @@ static void check_sound_gap(const char *path)
     engine_close(&e);
 }
 
+/* The process's processor time so far, s (Kovalen's CLOCK_ID_PROCESS_CPU:
+ * every thread of this program). */
+static double cpu_seconds(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0)
+        return NAN;
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/* What a seek to `at` costs, from the moment it is asked: the reader's
+ * seek done, the first picture of the new place (and where it is), the
+ * first sound (the clock running), the clock half a second past `at`,
+ * and the processor time spent meanwhile. `fresh`: asked right after
+ * opening, as the player's resume does; else after playing 1.5 s. */
+struct seek_cost {
+    double seek, picture, picture_at, sound, playing, cpu;
+    long   decoded;                     /* pictures decoded only to be dropped */
+};
+
+static bool seek_cost(const char *path, double at, bool fresh, bool near, struct seek_cost *c)
+{
+    struct engine e;
+    struct engine_options opt = { .volume = 0, .muted = true };
+    char why[256];
+    *c = (struct seek_cost){ NAN, NAN, NAN, NAN, NAN, NAN, 0 };
+    if (engine_open(&e, path, &opt, false, why, sizeof why) < 0) {
+        CHECK(false, "%s opens: %s", path, why);
+        return false;
+    }
+    struct picture cur = { 0 };
+    if (!fresh) {
+        struct scaler sc = { .flags = SWS_BILINEAR };
+        struct play_result r;
+        play_until(&e, &sc, 1.5, &r, &cur);
+        scaler_free(&sc);
+    }
+    double cpu0 = cpu_seconds(), t0 = seconds_now();
+    if (near)
+        engine_seek_near(&e, at);
+    else
+        engine_seek(&e, at);
+    while (seconds_now() - t0 < WAIT_LIMIT_MS / 1000.0) {
+        pthread_mutex_lock(&e.lock);
+        bool pending = e.seek_pending, sound = e.base_valid || e.mono;
+        int serial = e.serial;
+        pthread_mutex_unlock(&e.lock);
+        double now = seconds_now() - t0;
+        if (!pending && isnan(c->seek))
+            c->seek = now;
+        double clock = engine_clock(&e, uptime_ns());
+        if (!pending && engine_pick(&e, clock, &cur) && cur.serial == serial && isnan(c->picture)) {
+            c->picture = now;
+            c->picture_at = cur.pts - e.start;
+        }
+        if (cur.frame != NULL)
+            cur.shown = true;
+        if (!pending && sound && isnan(c->sound))
+            c->sound = now;
+        if (!pending && !isnan(c->sound) && !isnan(c->picture) &&
+            clock - e.start >= c->picture_at + 0.5 && isnan(c->playing))
+            c->playing = now;
+        if (!isnan(c->picture) && !isnan(c->playing))
+            break;
+        nap_ms(2);
+    }
+    c->cpu = cpu_seconds() - cpu0;
+    pthread_mutex_lock(&e.lock);
+    c->decoded = e.seek_decoded;
+    pthread_mutex_unlock(&e.lock);
+    picture_release(&cur);
+    engine_close(&e);
+    return true;
+}
+
+/* Going on where a film was stopped (the owner, 29 December 2026: black
+ * and silent for about 10 s, the processors busy, then playing). The
+ * clip: 150 s of H.264 with a keyframe every 10 s (x264's default group,
+ * B pictures) and AAC. Opened and sent at once to 77.3 s, as the player's
+ * resume does: near (engine_seek_near) the first picture is the keyframe
+ * at 70 s, within RESUME_PICTURE_S, nothing decoded only to be dropped,
+ * the sound and the clock running from there. An exact seek there (the
+ * arrows, the bar) decodes the way from 70 s but not the pictures nothing
+ * refers to (seek_skim): fewer than RESUME_SKIM of the stretch's 182. */
+#define RESUME_AT         77.3
+#define RESUME_KEY        70.0
+#define RESUME_PICTURE_S  1.5          /* QEMU without KVM; the Legion: tens of ms */
+#define RESUME_PLAYING_S  3.0
+#define RESUME_SKIM       0.6
+
+static void check_resume(const char *name)
+{
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s", LONG_DIR, name);
+    int before = failures;
+    struct seek_cost near, exact;
+    if (!seek_cost(path, RESUME_AT, true, true, &near) ||
+        !seek_cost(path, RESUME_AT, true, false, &exact))
+        return;
+    CHECK(near.picture < RESUME_PICTURE_S && fabs(near.picture_at - RESUME_KEY) < 0.05,
+          "%s: going on at %.1f s: the keyframe's picture (%.3f s) after %.3f s", name,
+          RESUME_AT, near.picture_at, near.picture);
+    CHECK(near.decoded == 0, "%s: going on: nothing decoded only to be dropped (%ld)", name,
+          near.decoded);
+    CHECK(!isnan(near.playing) && near.playing < RESUME_PLAYING_S,
+          "%s: going on: the sound and the clock half a second on after %.3f s", name,
+          near.playing);
+    double stretch = (RESUME_AT - RESUME_KEY) * 25;
+    /* exact: the target's picture, not the keyframe's - or a few after it
+     * when a loaded machine's sound clock ran on before the first picture
+     * came (AUDIT.md, A6) */
+    CHECK(exact.picture_at > RESUME_AT - 0.06 && exact.picture_at < RESUME_AT + 0.5,
+          "%s: an exact seek: the picture at %.3f", name, exact.picture_at);
+    CHECK(exact.decoded > 0 && exact.decoded < RESUME_SKIM * stretch,
+          "%s: an exact seek decodes the reference pictures only: %ld of %.0f", name,
+          exact.decoded, stretch);
+    printf("%s resume %s at %.1f s: near: picture %.3f s (at %.3f), sound %.3f s, playing %.3f s, "
+           "%ld dropped, cpu %.3f s; exact: picture %.3f s (at %.3f), playing %.3f s, %ld of %.0f "
+           "decoded to be dropped, cpu %.3f s\n", failures == before ? "ok  " : "FAIL", name,
+           RESUME_AT, near.picture, near.picture_at, near.sound, near.playing, near.decoded,
+           near.cpu, exact.picture, exact.picture_at, exact.playing, exact.decoded, stretch,
+           exact.cpu);
+    fflush(stdout);
+}
+
 static void check_long_clips(bool clips)
 {
     char mkv[256], ts[256];
@@ -716,6 +841,11 @@ static void check_long_clips(bool clips)
     }
     check_seek_back(mkv, "sync.mkv");
     check_seek_back(ts, "sync.ts");
+    char resume[256];
+    snprintf(resume, sizeof resume, "%s/resume.mkv", LONG_DIR);
+    CHECK(stat(resume, &st) == 0, "the resume clips are in " LONG_DIR);
+    check_resume("resume.mkv");
+    check_resume("resume.mp4");
     check_late_pictures(mkv);
     check_sound_gap(mkv);
 }
@@ -1762,6 +1892,147 @@ static void win_close(kui_app *a)
     video_set_start_file(NULL);
 }
 
+/* View: the menu bar and the bottom bar hidden and shown, from the
+ * keys, the View menu and the right-click menu's View submenu; while the
+ * menu bar is hidden, F10 and Alt+letter show it for a moment (the owner,
+ * 29 December 2026). */
+static void check_view_parts(kui_app *a)
+{
+    kui_ui *ui = kui_app_ui(a);
+    struct gfx_rect r, before, after;
+    CHECK(kui_rect_of(ui, ui_menu_title_id(MENU_FILE), &r) && kui_rect_of(ui, ui_seek_id(), &r),
+          "the menu bar and the bottom bar show");
+    CHECK(kui_rect_of(ui, ui_picture_id(), &before), "the picture is laid out");
+    CHECK(win_act(a, ui_command_id(CMD_MENU_BAR), KUI_SOURCE_AGENT) == -EACCES &&
+          win_act(a, ui_command_id(CMD_BOTTOM_BAR), KUI_SOURCE_AGENT) == -EACCES &&
+          ui_s.menu_bar_shown && ui_s.bottom_bar_shown,
+          "an agent can't hide the window's bars (the person's layout)");
+    win_key(a, 'm', KUI_MOD_CTRL);
+    win_step(a);
+    CHECK(!ui_s.menu_bar_shown && !kui_rect_of(ui, ui_menu_title_id(MENU_FILE), &r) &&
+          kui_rect_of(ui, ui_picture_id(), &after) && after.h > before.h,
+          "Ctrl+M hides the menu bar; the picture takes its room (%d -> %d)", before.h, after.h);
+    /* F10: the bar for a moment, the keyboard on File; Esc: gone again */
+    win_key(a, KUI_KEY_F10, 0);
+    win_step(a);
+    win_step(a);
+    CHECK(ui_s.menu_peek && kui_rect_of(ui, ui_menu_title_id(MENU_FILE), &r) &&
+          kui_focused(ui) == ui_menu_title_id(MENU_FILE),
+          "F10 shows the hidden menu bar for a moment, the keyboard on File");
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    win_step(a);
+    win_step(a);
+    CHECK(!ui_s.menu_peek && !ui_s.menu_bar_shown &&
+          !kui_rect_of(ui, ui_menu_title_id(MENU_FILE), &r), "Esc: hidden again");
+    /* Alt+I: View opens on the peeking bar; its Menu bar brings it back */
+    win_key(a, 'i', KUI_MOD_ALT);
+    win_step(a);
+    CHECK(ui_s.menu_peek && ui_s.menu_open == MENU_VIEW,
+          "Alt+I opens View while the menu bar is hidden (%d)", ui_s.menu_open);
+    CHECK(win_meaning_has(a, "Menu bar") && win_meaning_has(a, "Bottom bar"),
+          "View lists the menu bar and the bottom bar");
+    CHECK(win_act(a, ui_menu_item_id(CMD_MENU_BAR), KUI_SOURCE_PERSON) == 0 &&
+          ui_s.menu_bar_shown && !ui_s.menu_peek && ui_s.menu_open == MENU_NONE,
+          "View > Menu bar shows it again for good");
+    /* the bottom bar: Ctrl+B, then back from the right-click View submenu */
+    win_key(a, 'b', KUI_MOD_CTRL);
+    win_step(a);
+    CHECK(!ui_s.bottom_bar_shown && !kui_rect_of(ui, ui_seek_id(), &r) &&
+          !win_meaning_has(a, "Controls"), "Ctrl+B hides the bottom bar");
+    struct kui_msg menu = { .size = sizeof menu, .msg = MSG_PICTURE, .what = KUI_WHAT_MENU,
+                            .x = 300, .y = 200, .source = KUI_SOURCE_PERSON };
+    kui_app_deliver(a, &menu);
+    win_step(a);
+    CHECK(ui_s.menu_open == MENU_POPUP && kui_rect_of(ui, ui_popup_view_id(), &r),
+          "the right-click menu has View");
+    CHECK(win_act(a, ui_popup_view_id(), KUI_SOURCE_AGENT) == 0 && ui_s.popup_view_open,
+          "View opens its submenu (an agent may look)");
+    win_step(a);
+    CHECK(kui_rect_of(ui, ui_popup_view_item_id(CMD_MENU_BAR), &r) &&
+          kui_rect_of(ui, ui_popup_view_item_id(CMD_BOTTOM_BAR), &r) &&
+          kui_rect_of(ui, ui_popup_view_item_id(CMD_PLAYLIST), &r),
+          "the submenu: Menu bar, Bottom bar, Playlist");
+    CHECK(win_act(a, ui_popup_view_item_id(CMD_BOTTOM_BAR), KUI_SOURCE_AGENT) == -EACCES &&
+          !ui_s.bottom_bar_shown, "an agent can't show it from there either");
+    CHECK(win_act(a, ui_popup_view_item_id(CMD_BOTTOM_BAR), KUI_SOURCE_PERSON) == 0 &&
+          ui_s.bottom_bar_shown && ui_s.menu_open == MENU_NONE && !ui_s.popup_view_open,
+          "the person's Bottom bar there shows it again; the menus close");
+    win_step(a);
+    CHECK(kui_rect_of(ui, ui_seek_id(), &r) && kui_rect_of(ui, ui_picture_id(), &after) &&
+          after.h == before.h, "both bars back, the picture as it was (%d)", after.h);
+    /* the playlist from the same submenu (an agent may: it shows the
+     * folder's videos) */
+    kui_app_deliver(a, &menu);
+    win_step(a);
+    win_act(a, ui_popup_view_id(), KUI_SOURCE_PERSON);
+    bool list = ui_s.playlist_shown;
+    CHECK(win_act(a, ui_popup_view_item_id(CMD_PLAYLIST), KUI_SOURCE_AGENT) == 0 &&
+          ui_s.playlist_shown != list, "View > Playlist from the right-click menu");
+    if (ui_s.playlist_shown != list)
+        command_run(CMD_PLAYLIST, KUI_SOURCE_PERSON);
+}
+
+/* A click on the picture: nothing (the controls come back); a double-click
+ * with the left button: play or pause - and the first click of it starts
+ * nothing the second undoes (the owner, 29 December 2026). */
+static bool paused_after;
+static void picture_click(kui_app *a, int32_t x, int32_t y)
+{
+    struct kui_event down = { .size = sizeof down, .kind = KUI_EV_POINTER_DOWN, .x = x, .y = y,
+                              .button = 1, .time_ms = (win_time += 5) };
+    kui_app_event(a, &down);
+    struct kui_event up = down;
+    up.kind = KUI_EV_POINTER_UP;
+    up.time_ms = (win_time += 5);
+    kui_app_event(a, &up);
+    win_step(a);
+    paused_after = player_paused();
+}
+
+static void check_double_click(kui_app *a)
+{
+    struct gfx_rect r;
+    if (!kui_rect_of(kui_app_ui(a), ui_picture_id(), &r)) {
+        CHECK(false, "the picture is laid out");
+        return;
+    }
+    int32_t x = r.x + r.w / 2, y = r.y + r.h / 2;
+    win_time += 1000;                   /* no earlier click counts */
+    bool was = player_paused(), full = ui_s.full_screen;
+    picture_click(a, x, y);
+    CHECK(paused_after == was && ui_s.full_screen == full,
+          "a single click neither plays, pauses nor goes full screen");
+    picture_click(a, x, y);
+    CHECK(paused_after != was && ui_s.full_screen == full,
+          "a double-click %s, and stays in the window", was ? "plays" : "pauses");
+    win_time += 1000;
+    picture_click(a, x, y);
+    CHECK(paused_after != was, "a click a second later does nothing");
+    picture_click(a, x, y);
+    CHECK(paused_after == was, "another double-click %s again", was ? "pauses" : "plays");
+}
+
+/* The view checks in a window of their own, the clip paused at its start,
+ * so the time they take doesn't run the main window's clip to its end. */
+static void check_view_window(const char *av)
+{
+    char clip[512];
+    snprintf(clip, sizeof clip, "%s/h264-aac-movtext.mp4", av);
+    kui_app *a = win_open(clip, true);
+    if (a == NULL)
+        return;
+    if (!win_until(a, have_picture, WAIT_LIMIT_MS)) {
+        CHECK(false, "the view window's clip shows a picture");
+        win_close(a);
+        return;
+    }
+    player_pause(true);
+    win_step(a);
+    check_view_parts(a);
+    check_double_click(a);
+    win_close(a);
+}
+
 static void check_window(const char *av)
 {
     char clip[1024];
@@ -2068,11 +2339,98 @@ static void check_window(const char *av)
     win_close(a);
 }
 
+/* ------------------------------------------- the window's cost (AUDIT.md) */
+
+static double thread_cpu_seconds(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+        return NAN;
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/* The window's own work while a film plays, at a full screen's 1920x1080,
+ * as the desktop drives it: a refresh message every 16.7 ms (60 Hz), the
+ * view described again after it, what changed painted; the player's tick
+ * on its timer. Then paused. Real time on the sound's clock; the numbers
+ * are means per refresh, and processor seconds per second (all threads:
+ * the decoders' too; the window's thread alone). */
+static void window_cost(const char *path, const char *name)
+{
+    enum { W = 1920, H = 1080 };
+    kui_app *a = win_open(path, true);
+    if (a == NULL)
+        return;
+    struct gfx_surface s = { 0 };
+    if (!win_until(a, have_picture, WAIT_LIMIT_MS) || gfx_surface_alloc(&s, W, H) != 0) {
+        CHECK(false, "%s: the window's cost: no picture", name);
+        win_close(a);
+        return;
+    }
+    kui_ui *ui = kui_app_ui(a);
+    for (int pass = 0; pass < 2; pass++) {
+        bool paused = pass == 1;
+        if (paused)
+            player_pause(true);
+        long refreshes = 0, pictures = 0;
+        double update = 0, paint = 0, paint_new = 0, worst = 0;
+        double last_pts = player_picture() != NULL ? player_picture()->pts : -1;
+        double cpu0 = cpu_seconds(), main0 = thread_cpu_seconds(), t0 = seconds_now();
+        double next = t0;
+        while (seconds_now() - t0 < 4.0) {
+            double now = seconds_now();
+            if (now < next) {
+                nap_ms((unsigned)((next - now) * 1000) + 1);
+                continue;
+            }
+            next += 1.0 / 60;
+            uint64_t ms = uptime_ms();
+            if (ms > win_time)
+                win_time = ms;
+            kui_app_tick(a, win_time);
+            double u0 = seconds_now();
+            if (!paused) {
+                struct kui_msg m = { .size = sizeof m, .msg = MSG_FRAME, .what = KUI_WHAT_FRAME,
+                                     .value = (int64_t)(uptime_ns() + 16000000ull),
+                                     .source = KUI_SOURCE_PROGRAM };
+                kui_app_deliver(a, &m);
+            }
+            kui_app_frame(a, W, H);
+            double u1 = seconds_now();
+            kui_paint(ui, &s, false);
+            double u2 = seconds_now();
+            const struct picture *p = player_picture();
+            bool fresh = p != NULL && p->pts != last_pts;
+            if (fresh) {
+                last_pts = p->pts;
+                pictures++;
+                paint_new += u2 - u1;
+            }
+            refreshes++;
+            update += u1 - u0;
+            paint += u2 - u1;
+            if (u2 - u0 > worst)
+                worst = u2 - u0;
+        }
+        double took = seconds_now() - t0;
+        double cpu = (cpu_seconds() - cpu0) / took, main = (thread_cpu_seconds() - main0) / took;
+        printf("window cost %s %s at %dx%d: %ld refreshes, %ld new pictures; per refresh: "
+               "update + view %.0f us, paint %.0f us (%.0f us with a new picture), worst %.1f ms; "
+               "processor %.3f s/s (window thread %.3f s/s)\n", name,
+               paused ? "paused" : "playing", W, H, refreshes, pictures,
+               refreshes ? update / refreshes * 1e6 : 0, refreshes ? paint / refreshes * 1e6 : 0,
+               pictures ? paint_new / pictures * 1e6 : 0, worst * 1e3, cpu, main);
+        fflush(stdout);
+    }
+    gfx_surface_free(&s);
+    win_close(a);
+}
+
 /* The window's pictures: (scene, dark) hashed, and saved with
  * --golden-disk. A changed hash is printed with the new number; the
  * picture is looked at before the number here changes. */
 enum scene { SCENE_START, SCENE_RECENT, SCENE_MENU, SCENE_SETTINGS, SCENE_PAUSED,
-             SCENE_EQUALIZER, SCENE_COUNT };
+             SCENE_EQUALIZER, SCENE_VIEW_MENU, SCENE_POPUP_VIEW, SCENE_COUNT };
 
 /* The bar's icons drawn in the theme's ink (the owner's photo of 28
  * December 2026: dim, dark-fringed icons on the dark theme, a hollow stop
@@ -2154,7 +2512,8 @@ static int scene(const char *av, enum scene which, bool dark, struct gfx_surface
 {
     char clip[1024];
     snprintf(clip, sizeof clip, "%s/h264-aac-movtext.mp4", av);
-    kui_app *a = win_open(which == SCENE_PAUSED ? clip : NULL, dark);
+    bool film = which == SCENE_PAUSED || which == SCENE_POPUP_VIEW;
+    kui_app *a = win_open(film ? clip : NULL, dark);
     if (a == NULL)
         return -ENOMEM;
     static const struct recent recent[] = {
@@ -2173,6 +2532,9 @@ static int scene(const char *av, enum scene which, bool dark, struct gfx_surface
     case SCENE_SETTINGS:
         ui_s.dialog = DIALOG_SETTINGS;
         break;
+    case SCENE_VIEW_MENU:
+        ui_s.menu_open = MENU_VIEW;
+        break;
     case SCENE_EQUALIZER: {
         /* the Rock preset with one band moved: Custom, and the bar's
          * Equaliser tool on behind the dialog */
@@ -2184,10 +2546,18 @@ static int scene(const char *av, enum scene which, bool dark, struct gfx_surface
         break;
     }
     case SCENE_PAUSED:
+    case SCENE_POPUP_VIEW:
         player_pause(true);
         if (!win_until(a, have_picture, WAIT_LIMIT_MS)) {
             win_close(a);
             return -ETIMEDOUT;
+        }
+        if (which == SCENE_POPUP_VIEW) {
+            /* the right-click menu with its View submenu open */
+            ui_s.menu_open = MENU_POPUP;
+            ui_s.popup_x = 240;
+            ui_s.popup_y = 60;
+            ui_s.popup_view_open = true;
         }
         break;
     default:
@@ -2214,9 +2584,11 @@ static void check_pictures(const char *av, bool clips)
         [SCENE_SETTINGS] = { "settings", 0x541b613b409187f9ull, 0xec3c83e39eb6d314ull },
         [SCENE_PAUSED]   = { "paused",   0x27734bcd2f1f2bdfull, 0x7c5ec485272f921bull },
         [SCENE_EQUALIZER] = { "equalizer", 0xb9482421f6965ca0ull, 0xeb3cf942b0aa8d64ull },
+        [SCENE_VIEW_MENU] = { "view-menu", 0x57103a9de3633023ull, 0xe8d5407e3f37dd71ull },
+        [SCENE_POPUP_VIEW] = { "popup-view", 0xbe1f599cc41531f5ull, 0xacfd56d0a8935243ull },
     };
     for (int i = 0; i < SCENE_COUNT; i++) {
-        if (i == SCENE_PAUSED && !clips)
+        if ((i == SCENE_PAUSED || i == SCENE_POPUP_VIEW) && !clips)
             continue;
         for (int dark = 1; dark >= 0; dark--) {
             struct gfx_surface s = { 0 };
@@ -2296,10 +2668,20 @@ int video_selftest(int argc, char **argv)
     check_stops(av, list != NULL);
     fflush(stdout);
     check_window(av);
+    check_view_window(av);
     fflush(stdout);
     check_pictures(av, list != NULL);
     fflush(stdout);
     check_as_a_whole(av, list != NULL);
+    {
+        /* last: its 1080p buffers are not in the way of the benchmark's
+         * child (a 256 MB test machine) */
+        char path[512];
+        struct stat st;
+        snprintf(path, sizeof path, "%s/resume.mkv", LONG_DIR);
+        if (stat(path, &st) == 0)
+            window_cost(path, "resume.mkv");   /* numbers for AUDIT.md, no checks */
+    }
     if (failures != 0) {
         printf("video selftest: %d checks FAILED\n", failures);
         return 1;

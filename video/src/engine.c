@@ -445,8 +445,36 @@ static int seek_once(struct engine *e, double from, bool unindexed)
     return err;
 }
 
+/* A seek "near" a place (engine_seek_near: going on where a film was
+ * stopped) starts at the keyframe at or before it, when the file's index
+ * has one at most NEAR_BACK_MAX before: the first picture is then the
+ * first one decoded, at once, instead of after decoding the whole way
+ * from that keyframe to the exact place (seek_skim, video_main). A few
+ * seconds before where the person stopped is also where people expect to
+ * pick a film up again. Formats without an index (MPEG-TS) and keyframes
+ * further back keep the exact place. */
+#define NEAR_BACK_MAX 10.0
+
+static double near_keyframe(struct engine *e, double target)
+{
+    if (e->video_index < 0 || (e->fmt->iformat->flags & AVFMT_TS_DISCONT))
+        return target;
+    AVStream *st = e->fmt->streams[e->video_index];
+    if (st->time_base.num <= 0 || st->time_base.den <= 0)
+        return target;
+    int64_t ts = av_rescale_q((int64_t)(target * AV_TIME_BASE), AV_TIME_BASE_Q, st->time_base);
+    const AVIndexEntry *ie = avformat_index_get_entry_from_timestamp(st, ts, AVSEEK_FLAG_BACKWARD);
+    if (ie == NULL || !(ie->flags & AVINDEX_KEYFRAME))
+        return target;
+    double key = ts_seconds(ie->timestamp, st->time_base);
+    /* the file's index is outside data: only a place just before is taken */
+    if (!isfinite(key) || key > target || target - key > NEAR_BACK_MAX || key < e->start)
+        return target;
+    return key;
+}
+
 static void do_seek(struct engine *e, struct reader_state *rs, double target, int audio,
-                    int sub, unsigned request)
+                    int sub, unsigned request, bool near)
 {
     bool unindexed = (e->fmt->iformat->flags & AVFMT_TS_DISCONT) && e->video_index >= 0;
     double from = target > e->start ? target : e->start;
@@ -463,6 +491,8 @@ static void do_seek(struct engine *e, struct reader_state *rs, double target, in
         from = target - back > e->start ? target - back : e->start;
         err = seek_once(e, from, unindexed);
     }
+    if (near && err >= 0)
+        target = near_keyframe(e, target);
     reader_choose_subs(e, rs, sub);
     if (audio != e->audio_index) {
         for (unsigned i = 0; i < e->fmt->nb_streams; i++)
@@ -485,6 +515,7 @@ static void do_seek(struct engine *e, struct reader_state *rs, double target, in
     e->audio_index = audio;
     e->sub_choice = sub;
     e->target = target;
+    e->seek_decoded = 0;
     e->read_eof = e->video_eof = e->audio_eof = false;
     e->stop = STOP_NONE;                            /* it tries again from here */
     e->base_valid = false;
@@ -547,8 +578,9 @@ static void *reader_main(void *arg)
             double target = e->seek_target;
             int audio = e->seek_audio, sub = e->seek_sub;
             unsigned request = e->seek_requests;
+            bool near = e->seek_near;
             pthread_mutex_unlock(&e->lock);
-            do_seek(e, &rs, target, audio, sub, request);
+            do_seek(e, &rs, target, audio, sub, request, near);
             eof = false;
             errors = 0;
             continue;
@@ -692,6 +724,10 @@ static void receive_pictures(struct engine *e, AVCodecContext *dec, int serial, 
          * before the target. */
         if (pts + duration * 0.5 < target) {
             av_frame_free(&frame);
+            pthread_mutex_lock(&e->lock);
+            if (serial == e->serial)
+                e->seek_decoded++;              /* decoded only to be dropped */
+            pthread_mutex_unlock(&e->lock);
             continue;
         }
         if (!put_picture(e, frame, pts, duration, serial))
@@ -746,13 +782,38 @@ struct video_state {
     double  skip_from;                  /* the first passed over's time            */
     double  key_pts, key_gap;           /* the last keyframe seen, and the gap
                                            between the last two (NAN: unknown)   */
+    bool    skim;                       /* before the seek's target: the pictures
+                                           nothing refers to are not decoded     */
 };
+
+/* THE WAY TO A SEEK'S TARGET. A seek lands on the keyframe before its
+ * target, and every picture from there to the target is decoded only to
+ * be dropped (receive_pictures) - up to a whole group of pictures, ten
+ * seconds of film in most encodes, decoded at full work before the first
+ * picture shows (the owner, 29 December 2026: a film opened where it was
+ * stopped stayed black and silent for about 10 s, the processors busy).
+ * The pictures no other picture refers to (most B pictures: half or more
+ * of an encode's pictures) are never shown on that stretch, so they are
+ * not decoded at all there: skip_frame is the decoder's per-packet
+ * setting (frame threads copy it with each packet), set here from the
+ * packet's own time. Reference pictures are decoded as always, so the
+ * picture at the target is exactly what it would be. mpv does the same
+ * ("hr-seek-framedrop"). Packets without a time are decoded in full. */
+static void seek_skim(AVCodecContext *dec, struct video_state *vs, double pts, double duration)
+{
+    bool skim = !isnan(pts) && pts + duration < vs->target;
+    if (skim == vs->skim)
+        return;
+    vs->skim = skim;
+    if (!vs->light)                     /* (lightened: it skips them already) */
+        dec->skip_frame = skim ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+}
 
 static void lighten(struct engine *e, AVCodecContext *dec, struct video_state *vs, bool light)
 {
     if (light == vs->light)
         return;
-    dec->skip_frame = light ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+    dec->skip_frame = light || vs->skim ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
     dec->skip_loop_filter = light ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
     vs->light = light;
     uint64_t now = uptime_ns();
@@ -799,7 +860,9 @@ static bool late_policy(struct engine *e, AVCodecContext *dec, struct video_stat
         return true;
     }
     /* Not while decoding forward from a seek's keyframe to its target:
-     * those pictures are "late" by design, and are dropped anyway. */
+     * those pictures are "late" by design, and are dropped anyway (and
+     * the ones nothing refers to are not decoded: seek_skim). */
+    seek_skim(dec, vs, pts, e->frame_duration);
     if (isnan(vs->last_pts) || vs->last_pts < vs->target)
         return true;
     pthread_mutex_lock(&e->lock);
@@ -853,6 +916,8 @@ static void *video_main(void *arg)
             vs.to_key = false;
             vs.key_pts = NAN;               /* the gap is the film's: kept */
             lighten(e, dec, &vs, false);
+            vs.skim = false;
+            dec->skip_frame = AVDISCARD_DEFAULT;
             node_free(n);
             continue;
         }
@@ -1419,10 +1484,11 @@ bool engine_ended(struct engine *e)
 
 /* -------------------------------------------------------------- controls */
 
-static void request_seek(struct engine *e, double absolute, int audio, int sub)
+static void request_seek(struct engine *e, double absolute, int audio, int sub, bool near)
 {
     pthread_mutex_lock(&e->lock);
     e->seek_pending = true;
+    e->seek_near = near;
     e->seek_requests++;
     e->stop = STOP_NONE;                            /* the seek tries again */
     e->seek_target = absolute;
@@ -1432,7 +1498,7 @@ static void request_seek(struct engine *e, double absolute, int audio, int sub)
     pthread_mutex_unlock(&e->lock);
 }
 
-void engine_seek(struct engine *e, double position)
+static void seek_to_position(struct engine *e, double position, bool near)
 {
     if (!(position >= 0))
         position = 0;                               /* and NaN */
@@ -1444,7 +1510,17 @@ void engine_seek(struct engine *e, double position)
     int audio = e->seek_pending ? e->seek_audio : e->audio_index;
     int sub = e->seek_pending ? e->seek_sub : e->sub_choice;
     pthread_mutex_unlock(&e->lock);
-    request_seek(e, e->start + position, audio, sub);
+    request_seek(e, e->start + position, audio, sub, near);
+}
+
+void engine_seek(struct engine *e, double position)
+{
+    seek_to_position(e, position, false);
+}
+
+void engine_seek_near(struct engine *e, double position)
+{
+    seek_to_position(e, position, true);
 }
 
 void engine_pause(struct engine *e, bool paused)
@@ -1522,7 +1598,7 @@ void engine_next_audio(struct engine *e, char *out, size_t size)
         if (e->audio_tracks[i].index == now)
             at = i;
     int next = e->audio_tracks[(at + 1) % e->audio_count].index;
-    request_seek(e, e->start + engine_position(e), next, sub);
+    request_seek(e, e->start + engine_position(e), next, sub, false);
     snprintf(out, size, "Sound: %s", track_label(e->audio_tracks, e->audio_count, next));
 }
 
@@ -1548,7 +1624,7 @@ void engine_choose_subtitle(struct engine *e, int choice)
         e->sub_choice = choice;             /* off <-> external: nothing to read again */
     pthread_mutex_unlock(&e->lock);
     if (file_track)                         /* read the file's track from here again */
-        request_seek(e, e->start + engine_position(e), audio, choice);
+        request_seek(e, e->start + engine_position(e), audio, choice, false);
 }
 
 bool engine_choose_audio(struct engine *e, int index)
@@ -1564,7 +1640,7 @@ bool engine_choose_audio(struct engine *e, int index)
     int sub = e->seek_pending ? e->seek_sub : e->sub_choice;
     pthread_mutex_unlock(&e->lock);
     if (now != index)
-        request_seek(e, e->start + engine_position(e), index, sub);
+        request_seek(e, e->start + engine_position(e), index, sub, false);
     return true;
 }
 
