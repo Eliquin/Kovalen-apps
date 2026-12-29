@@ -7,11 +7,17 @@
  * outline is a shape with a smaller one cut out). Coverage is sampled 4 x
  * 4 per pixel, which gives soft edges at any size.
  *
- * An icon is made once per size and kept (icon_picture): white, with its
- * coverage as the alpha. kui draws such a picture as a shape in the
- * element's own colour (a button's text colour, the theme's), so the same
- * icon follows dark and light and the hover states (Music does the same,
- * Kovalen's user/programs/music/art.c).
+ * An icon is made once per size and kept (icon_picture): white, its
+ * coverage as the alpha, PREMULTIPLIED (0xAAAAAAAA for coverage AA) as
+ * every Kovalen surface is - gfx composites with px_over, src + dst x (1 -
+ * a), so a straight-alpha white (0xAAFFFFFF) overflows into the next
+ * channel at every soft edge and draws it dark (the bar's dim, fringed
+ * icons on the dark theme, the stop square's dark ring on the light one:
+ * fixed 29 December 2026). The bar draws these as shapes in the theme's
+ * ink (ui.c's icon template: only the alpha is read there), at exactly
+ * the size they are made at, so they follow dark, light, high contrast,
+ * disabled and the accent's face (Music does the same, Kovalen's
+ * user/programs/music/art.c).
  */
 #include <errno.h>
 #include <math.h>
@@ -194,6 +200,31 @@ static bool inside(const struct icon_def *d, float x, float y)
     return in;
 }
 
+/* Hinting: a rectangle's edges moved to whole pixels at `size`, at least
+ * one pixel wide, so a bar or an outline's stroke is solid ink instead of
+ * two half-covered grey columns (a 0.08-wide bar is 1.44 pixels at 18:
+ * never one full pixel unhinted). Rounded corners, discs, arcs and
+ * slanted edges stay soft. */
+static void hint(const struct icon_def *from, struct icon_def *to, int32_t size)
+{
+    *to = *from;
+    for (int i = 0; i < to->count; i++) {
+        struct shape *s = &to->s[i];
+        if (s->kind != S_RRECT)
+            continue;
+        for (int axis = 0; axis < 2; axis++) {
+            float a = s->v[axis] * (float)size, b = s->v[axis + 2] * (float)size;
+            float ra = floorf(a + 0.5f), rb = floorf(b + 0.5f);
+            if (rb - ra < 1.0f) {           /* thinner than a pixel: one, centred */
+                ra = floorf((a + b) / 2);
+                rb = ra + 1.0f;
+            }
+            s->v[axis] = ra / (float)size;
+            s->v[axis + 2] = rb / (float)size;
+        }
+    }
+}
+
 int icon_render(enum icon which, int32_t size, struct gfx_surface *out)
 {
     if ((unsigned)which >= ICON_COUNT || size < 1 || size > ICON_SIZE_MAX)
@@ -202,14 +233,17 @@ int icon_render(enum icon which, int32_t size, struct gfx_surface *out)
         gfx_surface_free(out);
     if (out->pixels == NULL && gfx_surface_alloc(out, size, size) < 0)
         return -ENOMEM;
-    const struct icon_def *d = &defs[which];
+    struct icon_def hinted;
+    hint(&defs[which], &hinted, size);
+    const struct icon_def *d = &hinted;
     for (int32_t py = 0; py < size; py++)
         for (int32_t px = 0; px < size; px++) {
             int hits = 0;
             for (int sy = 0; sy < 4; sy++)
                 for (int sx = 0; sx < 4; sx++)
                     hits += inside(d, (px + (sx + 0.5f) / 4) / size, (py + (sy + 0.5f) / 4) / size);
-            out->pixels[py * out->stride + px] = (uint32_t)(hits * 255 / 16) << 24 | 0xFFFFFFu;
+            uint32_t a = (uint32_t)(hits * 255 / 16);
+            out->pixels[py * out->stride + px] = a << 24 | a << 16 | a << 8 | a;
         }
     return 0;
 }

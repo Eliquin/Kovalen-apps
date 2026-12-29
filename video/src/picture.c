@@ -45,6 +45,7 @@ static struct {
 } made;
 static uint64_t changes;                /* picture_changed() */
 static struct gfx_surface big[2];       /* the flash's play and pause signs */
+static struct gfx_surface audio_sign;   /* the sound-only page's sign      */
 /* The window test's probe: a pixel of the picture, as painted, in the
  * window's pixels (full screen: the screen's). */
 static struct { bool wanted, done; int32_t x, y; uint32_t rgb; } probe;
@@ -121,6 +122,8 @@ void pictures_free(void)
     for (int i = 0; i < 2; i++)
         if (big[i].pixels != NULL)
             gfx_surface_free(&big[i]);
+    if (audio_sign.pixels != NULL)
+        gfx_surface_free(&audio_sign);
     scaler_free(&scaler);
     bitmap_cache_free(&bitmap_cache);
     made.valid = false;
@@ -343,7 +346,11 @@ static void paint_nothing(struct gfx_surface *s, struct gfx_rect r, const struct
     if (!player_loaded())
         return;
     int32_t d = kui_scaled(72, scale);
-    const struct gfx_surface *icon = icon_picture(ICON_AUDIO, d);
+    /* its own copy (as flash's): icon_picture's is the bar's, at its size */
+    struct gfx_surface *sign = &audio_sign;
+    int32_t size = d > ICON_SIZE_MAX ? ICON_SIZE_MAX : d;
+    const struct gfx_surface *icon = (sign->pixels != NULL && sign->width == size) ||
+                                     icon_render(ICON_AUDIO, size, sign) == 0 ? sign : NULL;
     struct engine *e = player_engine();
     bool waiting = e != NULL && e->video_index >= 0;   /* a picture is coming */
     if (icon != NULL && !waiting) {
