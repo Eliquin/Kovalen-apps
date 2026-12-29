@@ -77,7 +77,9 @@
 
 static void nap_ms(unsigned ms)
 {
-    struct timespec ts = { 0, (long)ms * 1000000L };
+    /* whole seconds apart: nanosleep refuses 1e9 ns or more (EINVAL) and
+     * would not sleep at all */
+    struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
 }
 
@@ -697,47 +699,190 @@ static void receive_pictures(struct engine *e, AVCodecContext *dec, int serial, 
     }
 }
 
+/* How late (s) the picture at `pts` is against the clock the pictures
+ * are picked by, now; NAN when that isn't known (paused, fast mode, after
+ * a seek before the first pick, or no pick for half a second: the window
+ * is not drawing, and nothing should be skipped for that). Under the lock. */
+static double lateness(const struct engine *e, int serial, double pts)
+{
+    if (!e->due_valid || e->due_serial != serial || e->paused || isnan(pts))
+        return NAN;
+    uint64_t now = uptime_ns();
+    if (now < e->due_ns)
+        return e->due_clock - pts;
+    if (now - e->due_ns > 500000000ull)
+        return NAN;
+    return e->due_clock + (double)(now - e->due_ns) / 1e9 * e->speed - pts;
+}
+
+/* THE LATE PICTURES. The sound is the clock and plays on whatever the
+ * pictures do; engine_pick shows the picture due and drops those whose
+ * time passed. But a decoder that fell behind (a stall: the disk, the
+ * machine busy, a heavy scene) and then only just keeps up never catches
+ * up: every picture arrives late by the same amount, and the reader keeps
+ * the sound fed from the packet queue's slack (QUEUE_BYTES_MAX: seconds
+ * of a film) - the picture stays behind the sound until a seek (the
+ * owner, 28 December 2026: "I have to fast forward 10 seconds for them to
+ * realign"). So, measured on each packet against the clock:
+ *  - LATE_LIGHTEN behind: the decoder skips the pictures no other picture
+ *    refers to (most B pictures) and the loop filter of the rest - the
+ *    picture is coarser for a moment, the work about halved;
+ *  - LATE_TO_KEY behind: the packets are passed over to the next keyframe
+ *    (the picture holds; the decoder starts clean there, in step), if the
+ *    film has keyframes at most KEY_GAP_MAX apart - one seen in this
+ *    stretch and the gap between two measured; else lightening only;
+ *  - within LATE_BACK, the full work again.
+ * ffplay drops late pictures after decoding (which saves nothing of the
+ * decoding) and mpv's "decoder+vo" frame dropping does the same as the
+ * first step here; the keyframe skip is VLC's "hurry up" in spirit. */
+struct video_state {
+    int     serial;
+    double  target, last_pts;
+    int     failing;
+    long    packets;                    /* for the self-test's fault              */
+    bool    light;                      /* the decoder lightened                  */
+    uint64_t light_ns;                  /* since when                             */
+    bool    to_key;                     /* passing over packets to a keyframe     */
+    double  skip_from;                  /* the first passed over's time            */
+    double  key_pts, key_gap;           /* the last keyframe seen, and the gap
+                                           between the last two (NAN: unknown)   */
+};
+
+static void lighten(struct engine *e, AVCodecContext *dec, struct video_state *vs, bool light)
+{
+    if (light == vs->light)
+        return;
+    dec->skip_frame = light ? AVDISCARD_NONREF : AVDISCARD_DEFAULT;
+    dec->skip_loop_filter = light ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
+    vs->light = light;
+    uint64_t now = uptime_ns();
+    if (light) {
+        vs->light_ns = now;
+    } else {
+        pthread_mutex_lock(&e->lock);
+        e->lightened += (double)(now - vs->light_ns) / 1e9;
+        pthread_mutex_unlock(&e->lock);
+    }
+}
+
+/* Whether to give the decoder this packet (false: passed over on the way
+ * to a keyframe). The first keyframe after a pass starts the decoder
+ * clean. */
+static bool late_policy(struct engine *e, AVCodecContext *dec, struct video_state *vs,
+                        const AVPacket *pkt)
+{
+    AVRational tb = e->fmt->streams[e->video_index]->time_base;
+    bool key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+    double pts = ts_seconds(pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts, tb);
+    if (key && !isnan(pts)) {
+        if (!isnan(vs->key_pts) && pts > vs->key_pts)
+            vs->key_gap = pts - vs->key_pts;
+        vs->key_pts = pts;
+    }
+    if (vs->to_key) {
+        /* No keyframe where one was due (a gap twice the measured one):
+         * decode on (the picture mends at the next keyframe) rather than
+         * hold it to the end. */
+        bool overdue = !isnan(pts) && !isnan(vs->skip_from) &&
+                       pts - vs->skip_from > 2 * vs->key_gap + 1;
+        if (!key && !overdue) {
+            pthread_mutex_lock(&e->lock);
+            e->late_packets++;
+            pthread_mutex_unlock(&e->lock);
+            return false;
+        }
+        vs->to_key = false;
+        if (key) {
+            avcodec_flush_buffers(dec);     /* what is in flight is late too */
+            vs->last_pts = NAN;             /* measured again from here */
+        }
+        return true;
+    }
+    /* Not while decoding forward from a seek's keyframe to its target:
+     * those pictures are "late" by design, and are dropped anyway. */
+    if (isnan(vs->last_pts) || vs->last_pts < vs->target)
+        return true;
+    pthread_mutex_lock(&e->lock);
+    double late = lateness(e, vs->serial, vs->last_pts);
+    pthread_mutex_unlock(&e->lock);
+    if (isnan(late))
+        return true;
+    if (late > LATE_TO_KEY && !key && !isnan(vs->key_gap) && vs->key_gap <= KEY_GAP_MAX) {
+        vs->to_key = true;
+        vs->skip_from = pts;
+        pthread_mutex_lock(&e->lock);
+        e->key_skips++;
+        e->late_packets++;
+        pthread_mutex_unlock(&e->lock);
+        lighten(e, dec, vs, true);
+        return false;
+    }
+    if (late > LATE_LIGHTEN)
+        lighten(e, dec, vs, true);
+    else if (late < LATE_BACK)
+        lighten(e, dec, vs, false);
+    return true;
+}
+
+/* The self-test's slow decoder (FAULT_SLOW_VIDEO). */
+static void slow_fault(struct engine *e, struct video_state *vs)
+{
+    if (e->opt.fault != FAULT_SLOW_VIDEO || vs->packets < e->opt.fault_after)
+        return;
+    if (vs->packets == e->opt.fault_after)
+        nap_ms(SLOW_STALL_MS);
+    else
+        nap_ms((unsigned)(e->frame_duration * SLOW_COST * 1000));
+}
+
 static void *video_main(void *arg)
 {
     struct engine *e = arg;
     AVCodecContext *dec = e->vdec;
-    int serial = -1, failing = 0;
-    long packets = 0;                               /* for the self-test's fault */
-    double target = 0, last_pts = NAN;
+    struct video_state vs = { .serial = -1, .last_pts = NAN, .key_pts = NAN, .key_gap = NAN };
     for (;;) {
         struct pkt_node *n = queue_get(e, &e->vq);
         if (n == NULL)
             break;
         if (n->kind == PKT_FLUSH) {
             avcodec_flush_buffers(dec);
-            serial = n->serial;
-            target = n->target;
-            last_pts = NAN;
-            failing = 0;
+            vs.serial = n->serial;
+            vs.target = n->target;
+            vs.last_pts = NAN;
+            vs.failing = 0;
+            vs.to_key = false;
+            vs.key_pts = NAN;               /* the gap is the film's: kept */
+            lighten(e, dec, &vs, false);
             node_free(n);
             continue;
         }
-        if (n->serial != serial) {                  /* from before a seek */
+        if (n->serial != vs.serial) {               /* from before a seek */
             node_free(n);
             continue;
         }
         if (n->kind == PKT_EOF) {
             avcodec_send_packet(dec, NULL);
-            receive_pictures(e, dec, serial, target, &last_pts, &failing);
+            receive_pictures(e, dec, vs.serial, vs.target, &vs.last_pts, &vs.failing);
             pthread_mutex_lock(&e->lock);
-            if (serial == e->serial)
+            if (vs.serial == e->serial)
                 e->video_eof = true;
             pthread_mutex_unlock(&e->lock);
             node_free(n);
             continue;
         }
-        bool fault = e->opt.fault == FAULT_DECODE && packets++ >= e->opt.fault_after;
+        if (!late_policy(e, dec, &vs, n->pkt)) {
+            node_free(n);
+            continue;
+        }
+        bool fault = e->opt.fault == FAULT_DECODE && vs.packets >= e->opt.fault_after;
+        slow_fault(e, &vs);
+        vs.packets++;
         for (;;) {
             int err = fault ? AVERROR_INVALIDDATA : avcodec_send_packet(dec, n->pkt);
             if (err == AVERROR(EAGAIN)) {
-                receive_pictures(e, dec, serial, target, &last_pts, &failing);
+                receive_pictures(e, dec, vs.serial, vs.target, &vs.last_pts, &vs.failing);
                 pthread_mutex_lock(&e->lock);
-                bool stale = e->abort || serial != e->serial;
+                bool stale = e->abort || vs.serial != e->serial;
                 pthread_mutex_unlock(&e->lock);
                 if (stale)
                     break;
@@ -745,14 +890,15 @@ static void *video_main(void *arg)
             }
             if (err < 0) {
                 pthread_mutex_lock(&e->lock);
-                decoder_failed(e, serial, &failing, "video", err);
+                decoder_failed(e, vs.serial, &vs.failing, "video", err);
                 pthread_mutex_unlock(&e->lock);
             }
             break;
         }
-        receive_pictures(e, dec, serial, target, &last_pts, &failing);
+        receive_pictures(e, dec, vs.serial, vs.target, &vs.last_pts, &vs.failing);
         node_free(n);
     }
+    lighten(e, dec, &vs, false);
     return NULL;
 }
 
@@ -816,6 +962,24 @@ static bool write_sound(struct engine *e, struct sound_state *ss, const int16_t 
                e->anchor_count < SPEED_ANCHORS_MAX) {
         /* (sound_frame keeps the old speed while the list is full) */
         e->anchors[e->anchor_count++] = (struct speed_anchor){ ss->written, pts, speed };
+    } else if (wanted && e->stream >= 0 && !e->opt.fast) {
+        /* A jump in the sound's own times: packets lost or damaged (the
+         * decoder skipped them), a gap in the file, a timestamp break.
+         * The stream plays the next sound straight after the last, so the
+         * clock - counted in frames from the anchor - would tell the time
+         * of the sound that was NOT there, off by the gap until the next
+         * seek, and every picture with it. The clock is put back on the
+         * sound's own time from this frame on. */
+        struct speed_anchor *last = &e->anchors[e->anchor_count - 1];
+        double expect = speed_map(e->anchors, e->anchor_count, ss->written);
+        if (fabs(pts - expect) > SOUND_JUMP) {
+            if (last->frame == ss->written)
+                last->pts = pts;
+            else if (e->anchor_count < SPEED_ANCHORS_MAX)
+                e->anchors[e->anchor_count++] = (struct speed_anchor){ ss->written, pts,
+                                                                       last->speed };
+            e->sound_jumps++;
+        }
     }
     pthread_mutex_unlock(&e->lock);
     if (!wanted)
@@ -840,6 +1004,15 @@ static bool write_sound(struct engine *e, struct sound_state *ss, const int16_t 
         }
         p += taken;
         bytes -= (size_t)taken;
+    }
+    if (e->opt.fault != FAULT_NONE) {
+        /* The self-test's record of what was written where (its own
+         * measure of the time heard, beside the clock's). */
+        pthread_mutex_lock(&e->lock);
+        e->sound_log[e->sound_log_at % SOUND_LOG_MAX] =
+            (struct sound_mark){ ss->written, pts, speed };
+        e->sound_log_at++;
+        pthread_mutex_unlock(&e->lock);
     }
     ss->written += (uint64_t)frames;
     return true;
@@ -1047,7 +1220,14 @@ static void *audio_main(void *arg)
             node_free(n);
             continue;
         }
-        bool fault = e->opt.fault == FAULT_DECODE && ss.packets++ >= e->opt.fault_after;
+        bool fault = e->opt.fault == FAULT_DECODE && ss.packets >= e->opt.fault_after;
+        if (e->opt.fault == FAULT_SOUND_GAP && ss.packets >= e->opt.fault_after &&
+            ss.packets < e->opt.fault_after + SOUND_GAP_PACKETS) {
+            ss.packets++;                           /* lost: never decoded */
+            node_free(n);
+            continue;
+        }
+        ss.packets++;
         for (;;) {
             int err = fault ? AVERROR_INVALIDDATA : avcodec_send_packet(ss.dec, n->pkt);
             if (err == AVERROR(EAGAIN)) {
@@ -1171,6 +1351,12 @@ bool engine_pick(struct engine *e, double clock, struct picture *cur)
 {
     bool changed = false;
     pthread_mutex_lock(&e->lock);
+    /* Where the pictures are due, for the video thread's late policy (a
+     * paused player passes a clock far in the past: nothing is due). */
+    e->due_valid = clock > -1e8 && !e->seek_pending;
+    e->due_clock = clock;
+    e->due_ns = uptime_ns();
+    e->due_serial = e->serial;
     while (e->picture_count > 0) {
         struct picture *p = &e->pictures[e->picture_first];
         if (p->serial != e->serial) {
@@ -1272,6 +1458,7 @@ void engine_pause(struct engine *e, bool paused)
             e->mono_media += (double)(now - e->mono_ns) / 1e9 * e->speed;
         e->mono_ns = now;
         e->paused = paused;
+        e->due_valid = false;
     }
     pthread_mutex_unlock(&e->lock);
 }

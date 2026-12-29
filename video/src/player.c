@@ -12,14 +12,19 @@
  * and picks pictures too while the window is hidden (no refreshes come
  * then, but the decoder must not wait for a window nobody sees).
  *
- * THE FOLDER. Opening a file reads its folder's other videos on a kui
+ * THE PLAYLIST. Opening a file reads its folder's other videos on a kui
  * task (playlist.c): Next / Previous and the list at the side, and with
  * "Play the next video" on (the default) an episode's end opens the next.
+ * The person can make the list their own (add videos and folders, take
+ * out, move, load and save .m3u / .m3u8, shuffle, repeat it); clearing it,
+ * or loading a file over it, asks first, and only the person can.
  *
  * REMEMBERED (/config/video.conf): the volume and mute; where the last
  * files were stopped ([resume], resume.c's keys: a film moved or renamed
  * goes on); the recent files ([recent], for File > Recent and the start
- * page); the settings dialog's choices ([player], [subtitles], [video]).
+ * page); the settings dialog's choices ([player], [subtitles], [video]);
+ * shuffle and repeat ([playlist]); the person's own playlist in
+ * /config/video-playlist.m3u8.
  * Nothing of the person's goes anywhere else: the player has no network,
  * no account and no cloud.
  */
@@ -46,7 +51,7 @@
 
 #define TICK_MS           40        /* while a film plays                      */
 #define TICK_IDLE_MS      250       /* paused, or nothing open: messages expire */
-#define CONTROLS_MS       2500      /* the controls hide after this while playing */
+
 #define OSD_MS            2500
 #define FLASH_MS          500
 #define DRAG_SEEK_MS      120       /* dragging the bar seeks this often         */
@@ -71,6 +76,16 @@ struct ui_state ui_s = { .menu_open = MENU_NONE };
 
 /* A task's data (kui_task_start): the worker's alone until its message. */
 struct folder_job { char folder[VIDEO_PATH_MAX]; struct playlist list; };
+/* The person's playlist work on a task: a folder to add, or an .m3u to
+ * read (outside data: parsed off the UI thread, playlist.c). */
+enum list_kind { LIST_ADD_FOLDER = 1, LIST_LOAD_M3U };
+struct list_job {
+    enum list_kind kind;
+    char path[VIDEO_PATH_MAX];
+    struct playlist list;
+    struct m3u_report report;
+};
+#define PLAYLIST_FILE "/config/video-playlist.m3u8"   /* the person's own list, kept */
 /* An .srt read and parsed on a task (hostile input: off the UI thread),
  * for the film open when it started (`film`): one opened meanwhile
  * doesn't get it. */
@@ -98,7 +113,7 @@ static struct {
     int               speed_tenths;
     struct eq_settings eq;                      /* the equaliser (saved)          */
     double            ab_a, ab_b;               /* < 0: not set */
-    bool              repeat;
+    bool              repeat, repeat_all, shuffle;     /* one video; the list; its order */
     double            audio_delay, subs_delay;
     enum fit          fit;
     enum aspect       aspect;
@@ -111,6 +126,12 @@ static struct {
     long              playlist_at;
     struct folder_job reading;
     int               reading_task;                 /* the task's id, or 0 */
+    long              list_selected;                /* the row the list's keys act on */
+    uint32_t         *order;                        /* shuffled: the playing order */
+    size_t            order_count;                  /* 0: to be made again */
+    struct list_job   list_job;
+    int               list_task;
+    int               save_request;                 /* Save playlist's chooser, or 0 */
     uint64_t          last_frame_ms;                /* the last refresh message */
     uint32_t          tick_ms;                      /* the tick timer's period */
     /* a chosen .srt, read by a task */
@@ -133,7 +154,9 @@ static struct {
         int      probe;                         /* 0 waiting, 1 on screen, -1 not, 2 no runner */
         uint64_t deadline;
     } wt;
-} p = { .ab_a = -1, .ab_b = -1, .playlist_at = -1 };
+} p = { .ab_a = -1, .ab_b = -1, .playlist_at = -1, .list_selected = -1 };
+
+static void list_changed(void);
 
 /* ---------------------------------------------------------------- small */
 
@@ -193,6 +216,9 @@ const struct eq_settings *player_eq(void) { return &p.eq; }
 struct engine *player_engine(void) { return p.loaded ? &p.engine : NULL; }
 const struct playlist *player_playlist(void) { return &p.playlist; }
 long player_playlist_at(void) { return p.playlist_at; }
+long player_list_selected(void) { return p.list_selected; }
+bool player_shuffle(void) { return p.shuffle; }
+bool player_repeat_all(void) { return p.repeat_all; }
 double player_ab_a(void) { return p.ab_a; }
 double player_audio_delay(void) { return p.audio_delay; }
 double player_subs_delay(void) { return p.subs_delay; }
@@ -477,19 +503,21 @@ static void remember_window(void)
         settings_set_int(p.prefs, "window", "height", h);
 }
 
+/* The window's title: the playing item's name alone (the owner, 29
+ * December 2026), "Video Player" with nothing open. A name too long for
+ * the title is cut on a whole character. */
 static void set_title(void)
 {
     char title[KUI_TITLE_MAX];
     if (p.loaded || p.error[0]) {
-        /* the name cut on a whole character to leave room for ours */
         const char *name = base_name(p.path);
-        size_t n = strlen(name), room = sizeof title - sizeof " - Video Player";
-        if (n > room) {
-            n = room;
+        size_t n = strlen(name);
+        if (n > sizeof title - 1) {
+            n = sizeof title - 1;
             while (n > 0 && ((unsigned char)name[n] & 0xC0) == 0x80)
                 n--;
         }
-        snprintf(title, sizeof title, "%.*s - Video Player", (int)n, name);
+        snprintf(title, sizeof title, "%.*s", (int)n, name);
     } else {
         snprintf(title, sizeof title, "Video Player");
     }
@@ -592,8 +620,21 @@ static void read_folder(const char *path)
         slash[1] = '\0';
     else
         *slash = '\0';
+    if (playlist_own(&p.playlist) && p.playlist.count > 0) {
+        /* the person's own list: the file joins it (at the end) */
+        p.playlist_at = playlist_find(&p.playlist, path);
+        if (p.playlist_at < 0) {
+            int r = playlist_add(&p.playlist, path);
+            if (r < 0)
+                osd("Not added to the playlist: %s", error_name(-r));
+            else
+                p.playlist_at = (long)p.playlist.count - 1;
+            list_changed();
+        }
+        return;
+    }
     if (strcmp(folder, p.playlist.folder) == 0 && p.playlist.count > 0) {
-        p.playlist_at = playlist_find(&p.playlist, base_name(path));
+        p.playlist_at = playlist_find(&p.playlist, path);
         return;                         /* the same folder: no need to read it again */
     }
     p.playlist_at = -1;
@@ -613,10 +654,17 @@ static void folder_read(const struct kui_msg *m)
         snprintf(p.folder_failed, sizeof p.folder_failed, "%s", p.reading.folder);
     else
         p.folder_failed[0] = '\0';
+    if (m->value >= 0 && playlist_own(&p.playlist) && p.playlist.count > 0) {
+        /* the person made a list of their own meanwhile: it stays */
+        playlist_free(&p.reading.list);
+        return;
+    }
     if (m->value >= 0) {
         playlist_free(&p.playlist);
         p.playlist = p.reading.list;    /* it moves over: names and all */
         memset(&p.reading.list, 0, sizeof p.reading.list);
+        p.order_count = 0;
+        p.list_selected = -1;
     } else {
         playlist_free(&p.reading.list);
     }
@@ -631,7 +679,7 @@ static void folder_read(const struct kui_msg *m)
             read_folder(p.path);
             return;
         }
-        p.playlist_at = playlist_find(&p.playlist, base_name(p.path));
+        p.playlist_at = playlist_find(&p.playlist, p.path);
     }
 }
 
@@ -640,14 +688,274 @@ static void open_in_folder(long index)
     if (index < 0 || (size_t)index >= p.playlist.count)
         return;
     char path[VIDEO_PATH_MAX];
-    const char *folder = p.playlist.folder;
-    bool root = strcmp(folder, "/") == 0;
-    if ((size_t)snprintf(path, sizeof path, "%s%s%s", folder, root ? "" : "/",
-                         p.playlist.names[index]) >= sizeof path) {
+    if ((size_t)snprintf(path, sizeof path, "%s", p.playlist.paths[index]) >= sizeof path) {
         osd("That video's path is too long to open.");
         return;
     }
     open_file(path);
+}
+
+/* --------------------------------------------------------- the playlist */
+
+/* The person's own list is kept in /config (an .m3u8, saved whole and
+ * atomically: a power cut leaves the old one or the new one); a folder's
+ * list is made again from the folder, so nothing is kept for it. */
+static void list_keep(void)
+{
+    if (p.test || !playlist_own(&p.playlist))
+        return;
+    if (!settings_persistent())
+        return;                         /* no /config on a disk: nothing outlives the run */
+    size_t size = 0;
+    char *text = playlist_m3u(&p.playlist, &size);
+    int r = text != NULL ? file_save_atomic(PLAYLIST_FILE, text, size) : -ENOMEM;
+    free(text);
+    if (r < 0)
+        osd("The playlist could not be kept for next time: %s", error_name(-r));
+}
+
+/* After any change to the list: the shuffled order is made again, the
+ * selection kept in range, the list kept. */
+static void list_changed(void)
+{
+    p.order_count = 0;
+    if (p.list_selected >= (long)p.playlist.count)
+        p.list_selected = (long)p.playlist.count - 1;
+    list_keep();
+}
+
+/* The person's list from last time (read whole, at most M3U_MAX, and
+ * parsed with the same care as any .m3u). Kept only when it has videos. */
+static void list_restore(void)
+{
+    if (p.test)
+        return;
+    char *text = malloc(M3U_MAX);
+    if (text == NULL)
+        return;
+    int h = file_open(PLAYLIST_FILE, FILE_READ);
+    long got = 0;
+    if (h >= 0) {
+        while (got < (long)M3U_MAX) {
+            long n = file_read(h, text + got, M3U_MAX - (size_t)got);
+            if (n <= 0)
+                break;
+            got += n;
+        }
+        handle_close(h);
+    }
+    struct playlist list = { 0 };
+    struct m3u_report r;
+    if (got > 0 && playlist_parse_m3u(text, (size_t)got, "/", &list, &r) == 0 && list.count > 0) {
+        playlist_free(&p.playlist);
+        p.playlist = list;
+    } else {
+        playlist_free(&list);
+    }
+    free(text);
+}
+
+/* Where `by` (+1, -1) goes from the video playing, in the playing order
+ * (shuffled or not), round again when the list repeats; -1: nowhere. */
+static long list_step_index(int by)
+{
+    size_t n = p.playlist.count;
+    if (p.playlist_at < 0 || n == 0)
+        return -1;
+    if (!p.shuffle) {
+        long to = p.playlist_at + by;
+        if (to < 0 || (size_t)to >= n)
+            to = p.repeat_all ? (to < 0 ? (long)n - 1 : 0) : -1;
+        return to == p.playlist_at && !p.repeat_all ? -1 : to;
+    }
+    if (p.order_count != n) {
+        uint32_t *order = realloc(p.order, n * sizeof *order);
+        if (order == NULL)
+            return -1;
+        p.order = order;
+        playlist_shuffle(n, (size_t)p.playlist_at, uptime_ns() ^ (uint64_t)n, p.order);
+        p.order_count = n;
+    }
+    size_t pos = 0;
+    while (pos < n && p.order[pos] != (uint32_t)p.playlist_at)
+        pos++;
+    if (pos == n)
+        return -1;
+    long to = (long)pos + by;
+    if (to < 0 || (size_t)to >= n) {
+        if (!p.repeat_all)
+            return -1;
+        to = to < 0 ? (long)n - 1 : 0;
+    }
+    return (long)p.order[to];
+}
+
+/* An edit to a folder's list makes it the person's own (playlist.c);
+ * the playing video's and the selected row's places follow the edit. */
+static void list_remove_selected(void)
+{
+    long i = p.list_selected;
+    if (i < 0 || playlist_remove(&p.playlist, (size_t)i) < 0)
+        return;
+    if (p.playlist_at == i)
+        p.playlist_at = -1;             /* it plays on, out of the list */
+    else if (p.playlist_at > i)
+        p.playlist_at--;
+    list_changed();
+}
+
+static void list_move_selected(int by)
+{
+    long i = p.list_selected, to = i + by;
+    if (i < 0 || to < 0 || (size_t)to >= p.playlist.count ||
+        playlist_move(&p.playlist, (size_t)i, (size_t)to) < 0)
+        return;
+    if (p.playlist_at == i)
+        p.playlist_at = to;
+    else if (p.playlist_at == to)
+        p.playlist_at = i;
+    p.list_selected = to;
+    list_changed();
+}
+
+static void list_clear(const struct kui_msg *m)
+{
+    if (m->source == KUI_SOURCE_AGENT)
+        return;
+    playlist_free(&p.playlist);         /* own and empty */
+    p.playlist_at = -1;
+    p.list_selected = -1;
+    ui_s.dialog = DIALOG_NONE;
+    list_changed();
+    osd("The playlist is empty. Opening a video lists its folder again.");
+}
+
+/* Adding a file to the person's list (from the chooser, a drop). */
+static void list_add(const char *path)
+{
+    int r = playlist_add(&p.playlist, path);
+    if (r < 0) {
+        osd("%s was not added: %s", base_name(path), r == -ENOSPC ? "the playlist is full"
+                                                                   : error_name(-r));
+        return;
+    }
+    if (p.loaded && p.playlist_at < 0)
+        p.playlist_at = playlist_find(&p.playlist, p.path);
+    list_changed();
+}
+
+static int64_t list_work(void *data, const kui_task *task)
+{
+    (void)task;
+    struct list_job *job = data;        /* the task's own until its message */
+    if (job->kind == LIST_ADD_FOLDER)
+        return playlist_read(job->path, &job->list);
+    char *text = malloc(M3U_MAX + 1);
+    if (text == NULL)
+        return -ENOMEM;
+    int h = file_open(job->path, FILE_READ);
+    if (h < 0) {
+        free(text);
+        return h;
+    }
+    size_t got = 0;
+    long n = 0;
+    while (got <= M3U_MAX && (n = file_read(h, text + got, M3U_MAX + 1 - got)) > 0)
+        got += (size_t)n;
+    handle_close(h);
+    int r = n < 0 ? (int)n : got > M3U_MAX ? -E2BIG : 0;
+    if (r == 0) {
+        char folder[VIDEO_PATH_MAX];
+        snprintf(folder, sizeof folder, "%s", job->path);
+        char *slash = strrchr(folder, '/');
+        if (slash != NULL)
+            *(slash == folder ? slash + 1 : slash) = '\0';
+        r = playlist_parse_m3u(text, got, folder, &job->list, &job->report);
+    }
+    free(text);
+    return r;
+}
+
+static void list_start(enum list_kind kind, const char *path)
+{
+    if (p.list_task > 0) {
+        osd("The playlist is still busy with the last one.");
+        return;
+    }
+    playlist_free(&p.list_job.list);
+    p.list_job.kind = kind;
+    snprintf(p.list_job.path, sizeof p.list_job.path, "%s", path);
+    int id = kui_task_start(ui_s.kui, MSG_LIST_READ, list_work, &p.list_job);
+    if (id <= 0)
+        osd("The playlist can't be read now: %s", error_name(-id));
+    p.list_task = id > 0 ? id : 0;
+}
+
+static void list_read(const struct kui_msg *m)
+{
+    p.list_task = 0;
+    struct list_job *job = &p.list_job;
+    if (m->value < 0) {
+        osd("%s can't be read: %s", base_name(job->path), m->value == -E2BIG
+            ? "it is too big for a playlist" : error_name((int)-m->value));
+        playlist_free(&job->list);
+        return;
+    }
+    if (job->kind == LIST_LOAD_M3U) {
+        playlist_free(&p.playlist);
+        p.playlist = job->list;
+        memset(&job->list, 0, sizeof job->list);
+        p.playlist_at = p.loaded ? playlist_find(&p.playlist, p.path) : -1;
+        p.list_selected = -1;
+        list_changed();
+        const struct m3u_report *r = &job->report;
+        size_t left = r->network + r->unusable + r->over;
+        if (left > 0)
+            osd("%s: %zu videos; %zu left out (%zu on the network: local files only)",
+                base_name(job->path), r->added, left, r->network);
+        else
+            osd("%s: %zu videos", base_name(job->path), r->added);
+        ui_s.playlist_shown = true;
+        return;
+    }
+    size_t added = 0, before = p.playlist.count;
+    for (size_t i = 0; i < job->list.count; i++)
+        if (playlist_find(&p.playlist, job->list.paths[i]) < 0 &&
+            playlist_add(&p.playlist, job->list.paths[i]) == 0)
+            added++;
+    if (before == 0 && added > 0 && !p.loaded) {
+        /* nothing played yet: the first of them */
+    }
+    playlist_free(&job->list);
+    if (p.loaded && p.playlist_at < 0)
+        p.playlist_at = playlist_find(&p.playlist, p.path);
+    list_changed();
+    osd("%zu videos added from %s", added, base_name(job->path));
+    ui_s.playlist_shown = true;
+}
+
+/* Save playlist: the chooser hands over an empty temporary file; the
+ * list goes into it, and only then does the chosen file change. */
+static void list_save_into(int handle, uint32_t request)
+{
+    size_t size = 0;
+    char *text = playlist_m3u(&p.playlist, &size);
+    long wrote = text != NULL ? 0 : -ENOMEM;
+    while (text != NULL && (size_t)wrote < size) {
+        long n = file_write(handle, text + wrote, size - (size_t)wrote);
+        if (n <= 0) {
+            wrote = n < 0 ? n : -EIO;
+            break;
+        }
+        wrote += n;
+    }
+    free(text);
+    handle_close(handle);
+    int r = kui_save_finish(ui_s.kui, request, wrote >= 0);
+    if (wrote < 0)
+        osd("The playlist was not saved: %s", error_name((int)-wrote));
+    else if (r < 0)
+        osd("The playlist was not saved: %s", error_name(-r));
 }
 
 /* -------------------------------------------------------- playing it */
@@ -689,6 +997,27 @@ static void set_paused(bool paused)
     tick_rate();
 }
 
+/* A seek or a step out of the end (or out of an early stop). ended()
+ * paused the ENGINE (the sound stream and the clock) while p.paused stayed
+ * false, so the bar showed Pause; a seek back from there used to clear
+ * p.ended and leave the engine paused - one still picture and a clock
+ * that never moved, until Space was pressed twice (the owner: "fast
+ * backwards does not work properly", 28 December 2026). Leaving the end
+ * now puts the engine back in step with what the bar shows: playing
+ * unless the person paused. */
+static void leave_end(void)
+{
+    if (!p.ended && !p.stopped[0])
+        return;
+    bool was_ended = p.ended;
+    p.ended = false;
+    p.stopped[0] = '\0';
+    if (was_ended) {
+        engine_pause(&p.engine, p.paused);
+        frames_on(!p.paused);
+    }
+}
+
 static void seek_to(double to, bool say)
 {
     if (!p.loaded)
@@ -699,8 +1028,7 @@ static void seek_to(double to, bool say)
     if (to < 0)
         to = 0;
     p.stepped = false;
-    p.ended = false;
-    p.stopped[0] = '\0';
+    leave_end();
     engine_seek(&p.engine, to);
     if (!p.paused)
         frames_on(true);
@@ -710,6 +1038,7 @@ static void seek_to(double to, bool say)
         osd("%s", t);
     }
     picture_changed();
+    tick_rate();
 }
 
 static void seek_by(double delta)
@@ -760,8 +1089,7 @@ static void step_seek(double to)
         return;
     }
     p.stepped = false;
-    p.ended = false;
-    p.stopped[0] = '\0';
+    leave_end();
     engine_seek(&p.engine, to);
     picture_changed();
 }
@@ -822,9 +1150,9 @@ static void video_step(int by)
         seek_to(0, false);              /* Previous: first back to this one's start */
         return;
     }
-    long to = p.playlist_at + by;
-    if (p.playlist_at < 0 || to < 0 || (size_t)to >= p.playlist.count) {
-        osd(by > 0 ? "This is the folder's last video." : "This is the folder's first video.");
+    long to = list_step_index(by);
+    if (to < 0) {
+        osd(by > 0 ? "This is the playlist's last video." : "This is the playlist's first video.");
         return;
     }
     open_in_folder(to);
@@ -1033,7 +1361,10 @@ static uint32_t choose_next = 1;
 
 const char *chooser_types(void)
 {
-    return "mkv mp4 m4v mov avi webm ts m2ts mts mpg mpeg ogv flv";
+    /* at most WM_CHOOSE_TYPES_MAX - 1 (63) bytes: the common endings;
+     * the rarer ones playlist.c knows (mpeg, 3g2, divx, m2v, asf) still play
+     * when dropped, listed from a folder or typed */
+    return "mkv mp4 m4v mov 3gp avi webm ts m2ts mts mpg vob ogv flv wmv";
 }
 
 void chooser_start(const char *path, char *out, size_t size)
@@ -1057,9 +1388,21 @@ static void choose(int what)
         return;                         /* it is up already */
     char folder[VIDEO_PATH_MAX];
     chooser_start(p.path, folder, sizeof folder);
-    int r = kui_choose(ui_s.kui, MSG_CHOSEN, WM_CHOOSE_OPEN, folder[0] ? folder : NULL, NULL,
-                       what == CMD_OPEN ? chooser_types() : "srt");
+    unsigned mode = what == CMD_PLAYLIST_ADD_FOLDER ? WM_CHOOSE_FOLDER
+                  : what == CMD_PLAYLIST_SAVE ? WM_CHOOSE_SAVE : WM_CHOOSE_OPEN;
+    const char *types = what == CMD_OPEN || what == CMD_PLAYLIST_ADD ? chooser_types()
+                      : what == CMD_OPEN_SUBTITLES ? "srt ass ssa"
+                      : what == CMD_PLAYLIST_OPEN ? "m3u m3u8"
+                      : what == CMD_PLAYLIST_SAVE ? "m3u8" : NULL;
+    int r = kui_choose(ui_s.kui, MSG_CHOSEN, mode, folder[0] ? folder : NULL,
+                       what == CMD_PLAYLIST_SAVE ? "Playlist.m3u8" : NULL, types);
     (void)choose_next;
+    if ((r == -ENOSYS || (r == -EINVAL && ui_s.headless)) && what != CMD_OPEN &&
+        what != CMD_OPEN_SUBTITLES) {
+        osd("The playlist's files are chosen in the desktop's file chooser, which isn't "
+            "here.");
+        return;
+    }
     if (r == -ENOSYS || (r == -EINVAL && ui_s.headless)) {
         /* no desktop (the player has the screen; a self-test's window):
          * the path is typed */
@@ -1091,7 +1434,7 @@ static int64_t srt_work(void *data, const kui_task *task)
     int e = gfx_file_read_all(job->path, SRT_MAX, &bytes, &size);
     if (e < 0)
         return e;
-    job->cues = sub_parse_srt(&job->list, (const char *)bytes, size, &job->latin1);
+    job->cues = sub_parse_file(&job->list, (const char *)bytes, size, &job->latin1);
     memory_unmap(bytes);
     return job->cues < 0 ? -ENOMEM : 0;
 }
@@ -1114,10 +1457,23 @@ static void srt_start(const char *path)
 
 static void chosen(const struct kui_msg *m)
 {
+    if (m->what == KUI_WHAT_SAVED && (int)m->last == p.save_request) {
+        p.save_request = 0;
+        if (m->value == 0)
+            osd("The playlist is saved.");
+        else
+            osd("The playlist was not saved: %s", error_name((int)-m->value));
+        return;
+    }
     if (m->what != KUI_WHAT_CHOSEN || (int)m->last != ui_s.choose_request)
         return;                         /* not ours */
     int what = ui_s.choose_what;
     ui_s.choose_request = 0;
+    if (what == CMD_PLAYLIST_SAVE && m->value >= 0) {
+        p.save_request = (int)m->last;
+        list_save_into((int)m->value, m->last);
+        return;
+    }
     if (m->value >= 0)
         handle_close((int)m->value);    /* FFmpeg reads by the path */
     if (m->value == -ECANCELED)
@@ -1135,6 +1491,15 @@ static void chosen(const struct kui_msg *m)
     path[m->text_len] = '\0';
     if (what == CMD_OPEN_SUBTITLES) {
         srt_start(path);
+        return;
+    }
+    if (what == CMD_PLAYLIST_ADD) {
+        list_add(path);
+        osd("Added: %s", base_name(path));
+        return;
+    }
+    if (what == CMD_PLAYLIST_ADD_FOLDER || what == CMD_PLAYLIST_OPEN) {
+        list_start(what == CMD_PLAYLIST_OPEN ? LIST_LOAD_M3U : LIST_ADD_FOLDER, path);
         return;
     }
     open_file(path);
@@ -1202,6 +1567,9 @@ bool command_person_only(enum command c)
     case CMD_FULL_SCREEN: case CMD_LEAVE_FULL_SCREEN:
     /* the person's settings and history */
     case CMD_SETTINGS: case CMD_CLEAR_HISTORY:
+    /* the person's files again (the chooser) and their whole list */
+    case CMD_PLAYLIST_ADD: case CMD_PLAYLIST_ADD_FOLDER: case CMD_PLAYLIST_OPEN:
+    case CMD_PLAYLIST_SAVE: case CMD_PLAYLIST_CLEAR:
         return true;
     default:
         /* opening a recent file is opening one of the person's files.
@@ -1226,9 +1594,25 @@ bool command_enabled(enum command c)
     case CMD_CLEAR_HISTORY:
         return p.recent_count > 0 || settings_get_list(p.prefs, "resume", "files", NULL, 0) > 0;
     case CMD_PREVIOUS_VIDEO:
-        return p.loaded && (p.playlist_at > 0 || player_position() > PREVIOUS_RESTARTS);
+        return p.loaded && (list_step_index(-1) >= 0 || player_position() > PREVIOUS_RESTARTS);
     case CMD_NEXT_VIDEO:
-        return p.playlist_at >= 0 && (size_t)(p.playlist_at + 1) < p.playlist.count;
+        return list_step_index(1) >= 0;
+    case CMD_PLAYLIST_ADD: case CMD_PLAYLIST_ADD_FOLDER: case CMD_PLAYLIST_OPEN:
+    case CMD_SHUFFLE: case CMD_REPEAT_ALL:
+        return true;
+    case CMD_PLAYLIST_SAVE: case CMD_PLAYLIST_CLEAR:
+        return p.playlist.count > 0;
+    /* the row chosen in the list on screen (not one chosen long ago in a
+     * list since hidden: Delete must not take out what isn't in sight) */
+    case CMD_PLAYLIST_REMOVE:
+        return ui_s.playlist_shown && p.list_selected >= 0 &&
+               (size_t)p.list_selected < p.playlist.count;
+    case CMD_PLAYLIST_UP:
+        return ui_s.playlist_shown && p.list_selected > 0 &&
+               (size_t)p.list_selected < p.playlist.count;
+    case CMD_PLAYLIST_DOWN:
+        return ui_s.playlist_shown && p.list_selected >= 0 &&
+               (size_t)p.list_selected + 1 < p.playlist.count;
     case CMD_PREVIOUS_CHAPTER: case CMD_NEXT_CHAPTER:
         return e != NULL && e->chapter_count > 0;
     case CMD_FRAME_BACK: case CMD_FRAME_FORWARD: case CMD_SNAPSHOT: case CMD_FIT: case CMD_FILL:
@@ -1267,6 +1651,8 @@ bool command_checked(enum command c)
     struct engine *e = player_engine();
     switch (c) {
     case CMD_REPEAT:          return p.repeat;
+    case CMD_REPEAT_ALL:      return p.repeat_all;
+    case CMD_SHUFFLE:         return p.shuffle;
     case CMD_AB_REPEAT:       return p.ab_a >= 0;
     case CMD_MUTE:            return p.muted;
     case CMD_PLAYLIST:        return ui_s.playlist_shown;
@@ -1351,8 +1737,40 @@ void command_run(enum command c, enum kui_source source)
     case CMD_AB_REPEAT:         ab_repeat(); break;
     case CMD_REPEAT:
         p.repeat = !p.repeat;
+        if (p.repeat)
+            p.repeat_all = false;       /* one or the other */
         osd(p.repeat ? "Repeat this video: on" : "Repeat this video: off");
         break;
+    case CMD_REPEAT_ALL:
+        p.repeat_all = !p.repeat_all;
+        if (p.repeat_all)
+            p.repeat = false;
+        settings_set_bool(p.prefs, "playlist", "repeat", p.repeat_all);
+        osd(p.repeat_all ? "Repeat the playlist: on" : "Repeat the playlist: off");
+        break;
+    case CMD_SHUFFLE:
+        p.shuffle = !p.shuffle;
+        p.order_count = 0;              /* a new order from the video playing */
+        settings_set_bool(p.prefs, "playlist", "shuffle", p.shuffle);
+        osd(p.shuffle ? "Shuffle: on" : "Shuffle: off");
+        break;
+    case CMD_PLAYLIST_ADD:
+    case CMD_PLAYLIST_ADD_FOLDER:
+        choose(c);
+        break;
+    case CMD_PLAYLIST_OPEN:
+        if (playlist_own(&p.playlist) && p.playlist.count > 0)
+            ui_s.dialog = DIALOG_REPLACE_LIST;  /* the person's list: asked first */
+        else
+            choose(c);
+        break;
+    case CMD_PLAYLIST_SAVE:
+        choose(c);
+        break;
+    case CMD_PLAYLIST_REMOVE:   list_remove_selected(); break;
+    case CMD_PLAYLIST_UP:       list_move_selected(-1); break;
+    case CMD_PLAYLIST_DOWN:     list_move_selected(1); break;
+    case CMD_PLAYLIST_CLEAR:    ui_s.dialog = DIALOG_CLEAR_LIST; break;
     case CMD_PREVIOUS_VIDEO:    video_step(-1); break;
     case CMD_NEXT_VIDEO:        video_step(1); break;
     case CMD_VOLUME_UP:         set_volume((int)p.volume + 5, false); break;
@@ -1651,10 +2069,13 @@ static void ended(void)
         seek_to(0, false);
         return;
     }
-    if (stop == STOP_NONE && p.auto_next && p.playlist_at >= 0 &&
-        (size_t)(p.playlist_at + 1) < p.playlist.count && !p.test) {
+    /* the next in the playlist: with "Play the next video" on, or when
+     * the person asked the whole list to repeat */
+    long next = stop == STOP_NONE && (p.auto_next || p.repeat_all) && !p.test
+              ? list_step_index(1) : -1;
+    if (next >= 0) {
         remember_position();
-        open_in_folder(p.playlist_at + 1);
+        open_in_folder(next);
         return;
     }
     p.ended = true;
@@ -1851,6 +2272,14 @@ int player_setup(kui_app *app, void *user)
     p.test = ui_s.headless || ui_s.window_test;
     p.prefs = settings_open("video");
     p.speed_tenths = 10;
+    p.shuffle = settings_get_bool(p.prefs, "playlist", "shuffle", false);
+    p.repeat_all = settings_get_bool(p.prefs, "playlist", "repeat", false);
+    list_restore();
+    /* Without the template the icons are still drawn (white, by kui's own
+     * icon button): not a reason to refuse to start. */
+    int t = ui_templates_add(kui_app_ui(app));
+    if (t < 0)
+        fprintf(stderr, "video: the icon template was refused (%d)\n", t);
     if (p.prefs == NULL)
         return -ENOMEM;
     if (p.test)
@@ -1912,6 +2341,10 @@ void player_end(void)
     save_settings();
     playlist_free(&p.playlist);
     playlist_free(&p.reading.list);
+    playlist_free(&p.list_job.list);
+    free(p.order);
+    p.order = NULL;
+    p.order_count = 0;
     sub_list_clear(&p.srt.list);
     pictures_free();
     icons_free();
@@ -1933,15 +2366,36 @@ static void dropped(const struct kui_msg *m)
     bool ok = d->count >= 1 && d->paths != NULL && d->paths[0] != NULL &&
               d->paths[0][0] == '/' && strlen(d->paths[0]) < VIDEO_PATH_MAX;
     bool video = ok && video_name(d->paths[0]);
-    bool srt = ok && p.loaded && strlen(d->paths[0]) > 4 &&
-               strcasecmp(d->paths[0] + strlen(d->paths[0]) - 4, ".srt") == 0;
+    size_t dn = ok ? strlen(d->paths[0]) : 0;
+    bool srt = ok && p.loaded && dn > 4 &&
+               (strcasecmp(d->paths[0] + dn - 4, ".srt") == 0 ||
+                strcasecmp(d->paths[0] + dn - 4, ".ass") == 0 ||
+                strcasecmp(d->paths[0] + dn - 4, ".ssa") == 0);
     switch (m->last) {
     case KUI_DROP_ENTER:
     case KUI_DROP_OVER:
         (void)kui_drag_answer(ui_s.kui, (uint32_t)m->value, video || srt ? WM_DRAG_COPY : 0);
         break;
     case KUI_DROP_DROP:
-        if (video) {
+        if (video && d->count > 1) {
+            /* several: all the videos into the person's list, the first
+             * of them played */
+            long first = -1;
+            for (uint32_t i = 0; i < d->count && i < PLAYLIST_MAX; i++) {
+                const char *q = d->paths[i];
+                if (q == NULL || q[0] != '/' || strlen(q) >= VIDEO_PATH_MAX || !video_name(q))
+                    continue;
+                long at = playlist_find(&p.playlist, q);
+                if (at < 0 && playlist_add(&p.playlist, q) == 0)
+                    at = (long)p.playlist.count - 1;
+                if (first < 0)
+                    first = at;
+            }
+            if (p.loaded && p.playlist_at < 0)
+                p.playlist_at = playlist_find(&p.playlist, p.path);
+            list_changed();
+            open_in_folder(first);
+        } else if (video) {
             char path[VIDEO_PATH_MAX];
             snprintf(path, sizeof path, "%s", d->paths[0]);
             open_file(path);
@@ -2048,8 +2502,21 @@ void player_update(kui_app *app, void *state, const struct kui_msg *m, void *use
             typed_open();
         break;
     case MSG_PLAYLIST_ITEM:
-        if (m->what == KUI_WHAT_ACTIVATE || m->what == KUI_WHAT_PRESS)
+        /* a click chooses the row (Delete, Alt+Up/Down act on it); a
+         * double-click or Enter plays it */
+        if (m->value < 0 || (size_t)m->value >= p.playlist.count)
+            break;
+        p.list_selected = m->value;
+        if (m->what == KUI_WHAT_ACTIVATE)
             open_in_folder(m->value);
+        break;
+    case MSG_LIST_READ: list_read(m); break;
+    case MSG_LIST_CLEAR_CONFIRM: list_clear(m); break;
+    case MSG_LIST_REPLACE_CONFIRM:
+        if (m->source != KUI_SOURCE_AGENT) {
+            ui_s.dialog = DIALOG_NONE;
+            choose(CMD_PLAYLIST_OPEN);
+        }
         break;
     case MSG_RECENT_ITEM:
         if ((m->what == KUI_WHAT_PRESS || m->what == KUI_WHAT_ACTIVATE) && m->value >= 0 &&

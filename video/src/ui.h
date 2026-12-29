@@ -37,6 +37,10 @@
 
 #include "kui/kui.h"
 
+/* The controls hide after this long without the pointer while a film
+ * plays (player.c; the self-test passes it without waiting). */
+#define CONTROLS_MS 2500
+
 struct engine;
 struct picture;
 struct bitmap_sub;
@@ -59,15 +63,30 @@ void icons_free(void);
 
 /* ------------------------------------------------------------- playlist */
 
-#define PLAYLIST_MAX       2000         /* videos listed from one folder     */
+#define PLAYLIST_MAX       2000         /* videos in the list, at most       */
 #define PLAYLIST_NAME_MAX  256          /* bytes of a name, with the NUL      */
-#define PLAYLIST_PATH_MAX  1024
+#define PLAYLIST_PATH_MAX  1024         /* bytes of a path, with the NUL      */
+#define M3U_MAX            (4u << 20)   /* a playlist file read, at most      */
 
+/* The playlist: the videos Next and Previous go through. Either a
+ * folder's (made when a video is opened: its folder's videos, sorted;
+ * `folder` names it) or the person's own (folder ""): what they added,
+ * loaded from an .m3u or kept in the order they gave. Editing a folder's
+ * list makes it the person's own. Paths are whole (start with /). */
 struct playlist {
     char   folder[PLAYLIST_PATH_MAX];
-    char (*names)[PLAYLIST_NAME_MAX];   /* sorted; malloc'd                  */
-    size_t count;
+    char (*paths)[PLAYLIST_PATH_MAX];   /* malloc'd, `capacity` of them       */
+    size_t count, capacity;
     bool   truncated;                   /* more than PLAYLIST_MAX were there  */
+};
+
+/* Why lines of an .m3u were left out (playlist_parse_m3u). */
+struct m3u_report {
+    size_t added;
+    size_t network;                     /* http://, rtsp://...: local only    */
+    size_t unusable;                    /* control characters, too long, a
+                                           file:// that isn't a local path    */
+    size_t over;                        /* past PLAYLIST_MAX                  */
 };
 
 /* Is `name` a video by its ending (the chooser's types)? */
@@ -79,8 +98,31 @@ int  natural_compare(const char *a, const char *b);
  * error (the folder can't be read, -ENOMEM, -ENAMETOOLONG). */
 int  playlist_read(const char *folder, struct playlist *out);
 void playlist_free(struct playlist *p);
-/* The index of `name`, or -1. */
-long playlist_find(const struct playlist *p, const char *name);
+bool playlist_own(const struct playlist *p);
+/* Entry i's file name (after the last /). */
+const char *playlist_name(const struct playlist *p, size_t i);
+/* The index of `path`, or -1. */
+long playlist_find(const struct playlist *p, const char *path);
+/* Add a whole path at the end: 0, -EINVAL (not a whole path, control
+ * characters, bad UTF-8), -ENAMETOOLONG, -ENOSPC (PLAYLIST_MAX), -ENOMEM.
+ * The list becomes the person's own. */
+int  playlist_add(struct playlist *p, const char *path);
+/* Take out entry i; move entry `from` to place `to` (both own the list
+ * then). -EINVAL for an index out of range. */
+int  playlist_remove(struct playlist *p, size_t i);
+int  playlist_move(struct playlist *p, size_t from, size_t to);
+/* Read an .m3u / .m3u8's text (hostile: any bytes, at most M3U_MAX) into
+ * out (emptied first; the person's own list). Relative paths are taken
+ * from `folder` (the file's); file:// URLs are decoded; other URLs and
+ * unusable lines are counted in `r`, never followed. 0, -E2BIG, -ENOMEM. */
+int  playlist_parse_m3u(const char *text, size_t size, const char *folder,
+                        struct playlist *out, struct m3u_report *r);
+/* The list as an .m3u8 (UTF-8, #EXTM3U, a #EXTINF title per entry, whole
+ * paths): a malloc'd text of *size bytes, NULL without memory. */
+char *playlist_m3u(const struct playlist *p, size_t *size);
+/* The order shuffled: out[0..count) a permutation with `first` first
+ * (the video playing stays where it is), from `seed`. */
+void playlist_shuffle(size_t count, size_t first, uint64_t seed, uint32_t *out);
 
 /* ------------------------------------------------------------- commands */
 
@@ -108,6 +150,10 @@ enum command {
     /* View, Help */
     CMD_PLAYLIST, CMD_ALWAYS_CONTROLS, CMD_SETTINGS, CMD_SHORTCUTS, CMD_ABOUT,
     CMD_CLEAR_HISTORY,
+    /* Playlist */
+    CMD_PLAYLIST_ADD, CMD_PLAYLIST_ADD_FOLDER, CMD_PLAYLIST_OPEN, CMD_PLAYLIST_SAVE,
+    CMD_PLAYLIST_REMOVE, CMD_PLAYLIST_UP, CMD_PLAYLIST_DOWN, CMD_PLAYLIST_CLEAR, CMD_SHUFFLE,
+    CMD_REPEAT_ALL,
     CMD_SIMPLE_COUNT,
     /* with an index */
     CMD_AUDIO_FIRST = 100,              /* + the track's place in audio_tracks */
@@ -149,6 +195,9 @@ enum {
     MSG_PLAYLIST_READ,                  /* the folder's task came back         */
     MSG_SUBS_READ,                      /* the chosen .srt's task came back    */
     MSG_CLEAR_CONFIRM,                  /* "Clear" in the clear-history dialog */
+    MSG_LIST_READ,                      /* a playlist task came back           */
+    MSG_LIST_CLEAR_CONFIRM,             /* "Clear" in Clear the playlist       */
+    MSG_LIST_REPLACE_CONFIRM,           /* "Open" in Replace the playlist      */
     MSG_SETTING = 100,                  /* + enum setting: a settings control  */
     /* the equaliser's dialog (agents too: it is the sound, like the volume) */
     MSG_EQ_ON = 200,                    /* its switch: .value 0 or 1           */
@@ -168,9 +217,10 @@ enum setting {
 enum fit { FIT_FIT, FIT_FILL, FIT_STRETCH, FIT_ORIGINAL };
 enum aspect { ASPECT_AUTO, ASPECT_16_9, ASPECT_4_3, ASPECT_21_9 };
 enum dialog { DIALOG_NONE, DIALOG_GOTO, DIALOG_PROPERTIES, DIALOG_SETTINGS, DIALOG_SHORTCUTS,
-              DIALOG_ABOUT, DIALOG_CLEAR, DIALOG_TYPED_OPEN, DIALOG_EQUALIZER };
-enum menu { MENU_NONE = -1, MENU_FILE, MENU_PLAYBACK, MENU_AUDIO, MENU_SUBTITLES, MENU_VIDEO,
-            MENU_VIEW, MENU_HELP, MENU_COUNT, MENU_POPUP = 50, MENU_MORE };
+              DIALOG_ABOUT, DIALOG_CLEAR, DIALOG_TYPED_OPEN, DIALOG_EQUALIZER,
+              DIALOG_CLEAR_LIST, DIALOG_REPLACE_LIST };
+enum menu { MENU_NONE = -1, MENU_FILE, MENU_PLAYBACK, MENU_PLAYLIST, MENU_AUDIO, MENU_SUBTITLES,
+            MENU_VIDEO, MENU_VIEW, MENU_HELP, MENU_COUNT, MENU_POPUP = 50, MENU_MORE };
 
 #define RECENT_MAX     8
 #define VIDEO_PATH_MAX 1024
@@ -221,6 +271,9 @@ extern struct ui_state ui_s;
 
 void ui_view(kui_ui *ui, const void *state, void *user);
 void ui_free(void);                     /* the view's own pictures */
+/* player_setup: the view's own template (the icon buttons' ink). 0 or
+ * kui_template_add's error (the bar then uses kui's own icon button). */
+int  ui_templates_add(kui_ui *ui);
 /* The controls' band over the picture, pixels at `scale` (subtitles go
  * above it). */
 int32_t ui_controls_height(uint32_t scale);
@@ -248,6 +301,7 @@ kui_id ui_command_id(enum command c);
 kui_id ui_picture_id(void);
 kui_id ui_seek_id(void);
 kui_id ui_volume_id(void);
+kui_id ui_bar_button_id(const char *name);  /* "stop", "play", "subtitles"...  */
 kui_id ui_eq_slider_id(int band);       /* EQ_BANDS: the preamp              */
 kui_id ui_eq_preset_id(int preset);
 kui_id ui_eq_switch_id(void);
@@ -277,6 +331,9 @@ const struct eq_settings *player_eq(void); /* the equaliser as set            */
 struct engine *player_engine(void);      /* NULL while nothing is open       */
 const struct playlist *player_playlist(void);
 long        player_playlist_at(void);    /* the open file's place, -1        */
+long        player_list_selected(void);  /* the playlist's chosen row, -1     */
+bool        player_shuffle(void);
+bool        player_repeat_all(void);
 size_t      player_recent(const struct recent **out);
 bool        player_ab(double *a, double *b);  /* the A-B repeat: true when both set */
 double      player_ab_a(void);           /* A alone (< 0: not set)            */

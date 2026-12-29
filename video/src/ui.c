@@ -55,13 +55,13 @@
 #define EXTRAS_FROM  1040               /* Open, Save this picture, Repeat    */
 #define TAGS_FROM    860                /* the tags                           */
 #define TOOLS_FROM   640                /* the Equaliser; a shorter volume    */
-#define ICON_PT      20                 /* its icon (kui fits it in 16 points)  */
+#define ICON_PT      18                 /* its icon: made at the size it is drawn */
 #define PANEL_W      300                /* the folder's videos               */
 #define DIALOG_W     460
 #define CHAPTERS_SHOWN 30               /* in the menu; Ctrl+arrows reach all */
 
 const char *const menu_titles[MENU_COUNT] = {
-    "&File", "&Playback", "&Audio", "&Subtitles", "&Video", "V&iew", "&Help",
+    "&File", "&Playback", "Play&list", "&Audio", "&Subtitles", "&Video", "V&iew", "&Help",
 };
 
 /* ----------------------------------------------------------------- ids */
@@ -103,6 +103,11 @@ kui_id ui_seek_id(void)
 static kui_id bar_button_id(const char *name)
 {
     return kui_child_id(kui_child_id(bar_id(), kui_key("row")), kui_key(name));
+}
+
+kui_id ui_bar_button_id(const char *name)
+{
+    return bar_button_id(name);
 }
 
 kui_id ui_volume_id(void)
@@ -252,8 +257,28 @@ static const struct menu_item video_items[] = {
     { NULL, NULL, 0 },
     { "Save this picture", "Ctrl+Shift+S", CMD_SNAPSHOT },
 };
+static const struct menu_item playlist_items[] = {
+    { "Show the playlist", "Ctrl+L", CMD_PLAYLIST },
+    { NULL, NULL, 0 },
+    { "Add a video" ELLIPSIS, NULL, CMD_PLAYLIST_ADD },
+    { "Add a folder" ELLIPSIS, NULL, CMD_PLAYLIST_ADD_FOLDER },
+    { "Open a playlist" ELLIPSIS, NULL, CMD_PLAYLIST_OPEN },
+    { "Save the playlist" ELLIPSIS, NULL, CMD_PLAYLIST_SAVE },
+    { NULL, NULL, 0 },
+    { "Take it out of the list", "Delete", CMD_PLAYLIST_REMOVE },
+    { "Move up", "Alt+Up", CMD_PLAYLIST_UP },
+    { "Move down", "Alt+Down", CMD_PLAYLIST_DOWN },
+    { "Clear the playlist" ELLIPSIS, NULL, CMD_PLAYLIST_CLEAR },
+    { NULL, NULL, 0 },
+    { "Shuffle", NULL, CMD_SHUFFLE },
+    { "Repeat the playlist", NULL, CMD_REPEAT_ALL },
+    { "Repeat this video", "Ctrl+R", CMD_REPEAT },
+    { NULL, NULL, 0 },
+    { "Previous video", "Page Up", CMD_PREVIOUS_VIDEO },
+    { "Next video", "Page Down", CMD_NEXT_VIDEO },
+};
 static const struct menu_item view_items[] = {
-    { "Videos in this folder", "Ctrl+L", CMD_PLAYLIST },
+    { "Playlist", "Ctrl+L", CMD_PLAYLIST },
     { "Always show the controls in full screen", NULL, CMD_ALWAYS_CONTROLS },
     { NULL, NULL, 0 },
     { "Forget recent videos" ELLIPSIS, NULL, CMD_CLEAR_HISTORY },
@@ -266,7 +291,8 @@ static const struct menu_item help_items[] = {
 
 static const struct { const struct menu_item *items; size_t count; } menus[MENU_COUNT] = {
 #define M(a) { a, sizeof a / sizeof a[0] }
-    M(file_items), M(playback_items), M(audio_items), M(subtitle_items), M(video_items),
+    M(file_items), M(playback_items), M(playlist_items), M(audio_items), M(subtitle_items),
+    M(video_items),
     M(view_items), M(help_items),
 #undef M
 };
@@ -412,7 +438,7 @@ static void menu(kui_ui *ui)
             item(ui, "Fill the window", NULL, CMD_FILL);
             item(ui, "Turn right", "Ctrl+T", CMD_ROTATE_RIGHT);
             kui_menu_separator(ui);
-            item(ui, "Videos in this folder", "Ctrl+L", CMD_PLAYLIST);
+            item(ui, "Playlist", "Ctrl+L", CMD_PLAYLIST);
             item(ui, "Always show the controls in full screen", NULL, CMD_ALWAYS_CONTROLS);
             item(ui, "Properties", "Ctrl+I", CMD_PROPERTIES);
             item(ui, "Settings" ELLIPSIS, NULL, CMD_SETTINGS);
@@ -455,7 +481,10 @@ static void commands(kui_ui *ui)
         { "Properties",       KUI_MOD_CTRL,                 'i',               CMD_PROPERTIES },
         { "Go to a time",     KUI_MOD_CTRL,                 'g',               CMD_GO_TO },
         { "Exit",             KUI_MOD_CTRL,                 'q',               CMD_EXIT },
-        { "Videos in this folder", KUI_MOD_CTRL,            'l',               CMD_PLAYLIST },
+        { "Playlist",         KUI_MOD_CTRL,                 'l',               CMD_PLAYLIST },
+        { "Take it out of the playlist", 0,                 KUI_KEY_DELETE,    CMD_PLAYLIST_REMOVE },
+        { "Move up in the playlist", KUI_MOD_ALT,           KUI_KEY_UP,        CMD_PLAYLIST_UP },
+        { "Move down in the playlist", KUI_MOD_ALT,         KUI_KEY_DOWN,      CMD_PLAYLIST_DOWN },
         { "Repeat this video", KUI_MOD_CTRL,                'r',               CMD_REPEAT },
         { "Save this picture", KUI_MOD_CTRL | KUI_MOD_SHIFT, 's',              CMD_SNAPSHOT },
         { "Turn right",       KUI_MOD_CTRL,                 't',               CMD_ROTATE_RIGHT },
@@ -477,6 +506,13 @@ static void commands(kui_ui *ui)
         { "Forget recent videos", 0, 0, CMD_CLEAR_HISTORY },
         { "Fit to the window", 0, 0, CMD_FIT },
         { "Fill the window",  0, 0, CMD_FILL },
+        { "Add a video to the playlist", 0, 0, CMD_PLAYLIST_ADD },
+        { "Add a folder to the playlist", 0, 0, CMD_PLAYLIST_ADD_FOLDER },
+        { "Open a playlist",  0, 0, CMD_PLAYLIST_OPEN },
+        { "Save the playlist", 0, 0, CMD_PLAYLIST_SAVE },
+        { "Clear the playlist", 0, 0, CMD_PLAYLIST_CLEAR },
+        { "Shuffle",          0, 0, CMD_SHUFFLE },
+        { "Repeat the playlist", 0, 0, CMD_REPEAT_ALL },
     };
     kui_column(ui, KUI_KEY("commands"), .width = KUI_FIXED(0), .height = KUI_FIXED(0)) {
         for (size_t i = 0; i < sizeof list / sizeof list[0]; i++) {
@@ -490,15 +526,78 @@ static void commands(kui_ui *ui)
 
 /* ------------------------------------------------------------ controls */
 
+/* THE ICON BUTTONS' INK (the owner's photo of 28 December 2026: on the
+ * dark theme stop, previous, next and every tool were dim and fringed,
+ * and the light theme drew the stop square wrong). kui's built-in icon
+ * button shows its .image as a picture, as it is: never in the theme's
+ * colours, never dimmed when disabled, never re-inked for high contrast.
+ * So the bar's icons are drawn by this template instead - the built-in
+ * one's face, with the image as a SHAPE (its alpha in the part's colour):
+ *   normal    the theme's text colour (white on dark, near black on light)
+ *   disabled  the theme's disabled colour (kui dims shapes there too)
+ *   on        a face of its own (tool_on); the ink stays the text colour
+ *   accent    the play button's face sets the colour to on-accent
+ *   hover, pressed: the theme's pills behind the same ink
+ *   high contrast: kui keeps the ink at 3:1 or better on what it sits on
+ * and the image part is ICON_PT points, the size icons.c makes it at, so
+ * nothing is resampled (a 20-point picture squeezed into 16 points smeared
+ * its thin strokes). One template for every icon button: the colour is
+ * decided in one place, not per button. */
+static const struct kui_setter icon_face[] = {
+    KUI_SET(0, 0, KUI_PR_RADIUS, KUI_V_SIZE, KUI_S_RADIUS),
+    KUI_SET_TOKEN(KUI_ST_HOT, KUI_PR_BACKGROUND, KUI_C_HOVER),
+    KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_PRESSED),
+};
+static const struct kui_setter icon_ink[] = {
+    KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_TEXT),
+    KUI_SET_TOKEN(KUI_ST_DISABLED, KUI_PR_COLOR, KUI_C_DISABLED),
+};
+static const struct kui_part icon_parts[] = {
+    { .kind = KUI_STACK, .depth = 0, .flags = KUI_PART_RING,
+      .bind = KUI_PROP_BIT(KUI_PR_BACKGROUND) | KUI_PROP_BIT(KUI_PR_BORDER) |
+              KUI_PROP_BIT(KUI_PR_RADIUS),
+      .props = { .size = sizeof(struct kui_props), .width = KUI_SIZED(KUI_S_BUTTON_HEIGHT),
+                 .height = KUI_SIZED(KUI_S_BUTTON_HEIGHT), .align_x = KUI_CENTER,
+                 .align_y = KUI_CENTER },
+      .setters = icon_face, .setter_count = sizeof icon_face / sizeof icon_face[0] },
+    { .kind = KUI_IMAGE, .depth = 1, .show = KUI_SHOW_IMAGE, .bind = KUI_PROP_BIT(KUI_PR_COLOR),
+      .props = { .size = sizeof(struct kui_props), .width = KUI_FIXED(ICON_PT),
+                 .height = KUI_FIXED(ICON_PT) },
+      .setters = icon_ink, .setter_count = sizeof icon_ink / sizeof icon_ink[0] },
+};
+static const struct kui_template icon_template = {
+    .size = sizeof(struct kui_template), .name = "video-icon", .parts = icon_parts,
+    .part_count = sizeof icon_parts / sizeof icon_parts[0],
+};
+static uint32_t icon_template_id;       /* 0: kui's own (the icons still white) */
+
+int ui_templates_add(kui_ui *ui)
+{
+    return kui_template_add(ui, &icon_template, &icon_template_id);
+}
+
+/* What a bar button looks like beyond its icon: a face of its own (the
+ * play button's accent, a tool that is on). */
+struct face { const struct kui_setter *setters; uint32_t count; uint16_t size, radius; };
+static const struct face plain_face = { NULL, 0, BUTTON, 6 };
+
+static void icon_button_face(kui_ui *ui, const char *key, enum icon icon, const char *name,
+                             const char *tip, uint32_t msg, int32_t value, uint32_t flags,
+                             const struct face *face)
+{
+    kui_button(ui, "", .key = kui_key(key), .variant = KUI_BUTTON_ICON,
+               .template_id = icon_template_id, .name = name, .tooltip = tip, .msg = msg,
+               .value = value, .flags = flags, .width = KUI_FIXED(face->size),
+               .height = KUI_FIXED(face->size), .radius = face->radius,
+               .setters = face->setters, .setter_count = face->count,
+               .image = icon_picture(icon, kui_scaled(ICON_PT, kui_scale(ui))),
+               .image_version = icons_version() << 8 | (uint64_t)icon);
+}
+
 static void icon_button(kui_ui *ui, const char *key, enum icon icon, const char *name,
                         const char *tip, uint32_t msg, int32_t value, uint32_t flags)
 {
-    uint32_t scale = kui_scale(ui);
-    kui_button(ui, "", .key = kui_key(key), .variant = KUI_BUTTON_ICON, .name = name,
-               .tooltip = tip, .msg = msg, .value = value, .flags = flags,
-               .width = KUI_FIXED(BUTTON), .height = KUI_FIXED(BUTTON), .radius = 6,
-               .image = icon_picture(icon, kui_scaled(ICON_PT, scale)),
-               .image_version = icons_version() << 8 | (uint64_t)icon);
+    icon_button_face(ui, key, icon, name, tip, msg, value, flags, &plain_face);
 }
 
 static void command_button(kui_ui *ui, const char *key, enum icon icon, const char *name,
@@ -660,10 +759,13 @@ static const struct kui_setter play_face[] = {
     KUI_SET_TOKEN(KUI_ST_PRESSED, KUI_PR_BACKGROUND, KUI_C_ACCENT_PRESSED),
     KUI_SET_TOKEN(0, KUI_PR_COLOR, KUI_C_ON_ACCENT),
 };
-/* A tool that is on (Repeat): a face that stays. */
+static const struct face play_button = { play_face, sizeof play_face / sizeof play_face[0],
+                                         PLAY_BUTTON, PLAY_BUTTON / 2 };
+/* A tool that is on (Repeat, the equaliser): a face that stays. */
 static const struct kui_setter tool_on[] = {
     KUI_SET_TOKEN(0, KUI_PR_BACKGROUND, KUI_C_ROW_SELECTED),
 };
+static const struct face on_face = { tool_on, 1, BUTTON, 6 };
 
 static void bar_separator(kui_ui *ui, const char *key)
 {
@@ -732,18 +834,9 @@ static void bar_body(kui_ui *ui)
         command_button(ui, "previous", ICON_PREVIOUS, "Previous video",
                        "Previous video (Page Up)", CMD_PREVIOUS_VIDEO);
         kui_box(ui, KUI_KEY("play-room"), .width = KUI_FIXED(4));
-        kui_button(ui, "", .key = kui_key("play"), .variant = KUI_BUTTON_ICON,
-                   .name = playing ? "Pause" : "Play",
-                   .tooltip = playing ? "Pause (Space)" : "Play (Space)",
-                   .msg = MSG_COMMAND, .value = (int32_t)CMD_PLAY_PAUSE,
-                   .flags = command_flags(CMD_PLAY_PAUSE),
-                   .width = KUI_FIXED(PLAY_BUTTON), .height = KUI_FIXED(PLAY_BUTTON),
-                   .radius = PLAY_BUTTON / 2,
-                   .setters = play_face, .setter_count = sizeof play_face / sizeof play_face[0],
-                   .image = icon_picture(playing ? ICON_PAUSE : ICON_PLAY,
-                                         kui_scaled(ICON_PT, kui_scale(ui))),
-                   .image_version = icons_version() << 8 |
-                                    (uint64_t)(playing ? ICON_PAUSE : ICON_PLAY));
+        icon_button_face(ui, "play", playing ? ICON_PAUSE : ICON_PLAY, playing ? "Pause" : "Play",
+                         playing ? "Pause (Space)" : "Play (Space)", MSG_COMMAND,
+                         (int32_t)CMD_PLAY_PAUSE, command_flags(CMD_PLAY_PAUSE), &play_button);
         kui_box(ui, KUI_KEY("play-room2"), .width = KUI_FIXED(4));
         command_button(ui, "next", ICON_NEXT, "Next video", "Next video (Page Down)",
                        CMD_NEXT_VIDEO);
@@ -767,14 +860,10 @@ static void bar_body(kui_ui *ui)
             command_button(ui, "snapshot", ICON_SNAPSHOT, "Save this picture",
                            "Save this picture (Ctrl+Shift+S)", CMD_SNAPSHOT);
             bool repeat = command_checked(CMD_REPEAT);
-            kui_button(ui, "", .key = kui_key("repeat"), .variant = KUI_BUTTON_ICON,
-                       .name = repeat ? "Repeat this video, on" : "Repeat this video, off",
-                       .tooltip = "Repeat this video (Ctrl+R)", .msg = MSG_COMMAND,
-                       .value = (int32_t)CMD_REPEAT, .flags = command_flags(CMD_REPEAT),
-                       .width = KUI_FIXED(BUTTON), .height = KUI_FIXED(BUTTON), .radius = 6,
-                       .setters = repeat ? tool_on : NULL, .setter_count = repeat ? 1 : 0,
-                       .image = icon_picture(ICON_REPEAT, kui_scaled(ICON_PT, kui_scale(ui))),
-                       .image_version = icons_version() << 8 | (uint64_t)ICON_REPEAT);
+            icon_button_face(ui, "repeat", ICON_REPEAT,
+                             repeat ? "Repeat this video, on" : "Repeat this video, off",
+                             "Repeat this video (Ctrl+R)", MSG_COMMAND, (int32_t)CMD_REPEAT,
+                             command_flags(CMD_REPEAT), repeat ? &on_face : &plain_face);
         }
         icon_button(ui, "subtitles", ICON_SUBTITLES, "Subtitles", "Subtitles (S)",
                     MSG_MENU_POPUP, MENU_SUBTITLES, 0);
@@ -782,17 +871,13 @@ static void bar_body(kui_ui *ui)
                     MSG_MENU_POPUP, MENU_AUDIO, 0);
         if (show_tools) {
             const struct eq_settings *eq = player_eq();
-            kui_button(ui, "", .key = kui_key("equalizer"), .variant = KUI_BUTTON_ICON,
-                       .name = eq->on ? "Equaliser, on" : "Equaliser, off",
-                       .tooltip = "Equaliser", .msg = MSG_COMMAND,
-                       .value = (int32_t)CMD_EQUALIZER, .flags = command_flags(CMD_EQUALIZER),
-                       .width = KUI_FIXED(BUTTON), .height = KUI_FIXED(BUTTON), .radius = 6,
-                       .setters = eq->on ? tool_on : NULL, .setter_count = eq->on ? 1 : 0,
-                       .image = icon_picture(ICON_EQUALIZER, kui_scaled(ICON_PT, kui_scale(ui))),
-                       .image_version = icons_version() << 8 | (uint64_t)ICON_EQUALIZER);
+            icon_button_face(ui, "equalizer", ICON_EQUALIZER,
+                             eq->on ? "Equaliser, on" : "Equaliser, off", "Equaliser",
+                             MSG_COMMAND, (int32_t)CMD_EQUALIZER, command_flags(CMD_EQUALIZER),
+                             eq->on ? &on_face : &plain_face);
         }
-        command_button(ui, "playlist", ICON_PLAYLIST, "Videos in this folder",
-                       "Videos in this folder (Ctrl+L)", CMD_PLAYLIST);
+        command_button(ui, "playlist", ICON_PLAYLIST, "Playlist",
+                       "Playlist (Ctrl+L)", CMD_PLAYLIST);
         icon_button(ui, "more", ICON_MORE, "More", "More", MSG_MENU_POPUP, MENU_MORE, 0);
         command_button(ui, "full", ui_s.full_screen ? ICON_WINDOWED : ICON_FULL_SCREEN,
                        ui_s.full_screen ? "Leave full screen" : "Full screen",
@@ -874,10 +959,14 @@ static const struct gfx_surface *start_sign(kui_ui *ui)
         return &sign_surface;
     if (icon_render(ICON_FILM, size > ICON_SIZE_MAX ? ICON_SIZE_MAX : size, &sign_surface) < 0)
         return NULL;                    /* without memory: no sign, the words stay */
+    /* premultiplied, as kui composites pictures (icons.c) */
+    uint32_t r = accent >> 16 & 0xFF, g = accent >> 8 & 0xFF, b = accent & 0xFF;
     for (int32_t y = 0; y < sign_surface.height; y++)
         for (int32_t x = 0; x < sign_surface.width; x++) {
             uint32_t *px = &sign_surface.pixels[(size_t)y * sign_surface.stride + x];
-            *px = (*px & 0xFF000000u) | accent;
+            uint32_t a = *px >> 24;
+            *px = a << 24 | (r * a + 127) / 255 << 16 | (g * a + 127) / 255 << 8 |
+                  (b * a + 127) / 255;
         }
     sign_colour = accent;
     sign_version++;
@@ -978,34 +1067,56 @@ static void start_page(kui_ui *ui)
 static void playlist_panel(kui_ui *ui)
 {
     const struct playlist *pl = player_playlist();
-    long at = player_playlist_at();
+    long at = player_playlist_at(), chosen = player_list_selected();
+    bool own = playlist_own(pl);
     kui_separator_v(ui);
     kui_column(ui, KUI_KEY("playlist"), .width = KUI_FIXED(PANEL_W), .height = KUI_GROW,
-               .background = KUI_TOKEN(KUI_C_SIDEBAR), .name = "Videos in this folder") {
+               .background = KUI_TOKEN(KUI_C_SIDEBAR), .name = "Playlist") {
         kui_row(ui, KUI_KEY("head"), .width = KUI_GROW, .height = KUI_FIXED(44), .gap = 8,
                 .pad = { .left = 14, .right = 6 }, .align_y = KUI_CENTER) {
             char count[48];
             snprintf(count, sizeof count, "%zu%s", pl->count, pl->truncated ? "+" : "");
-            kui_text(ui, "In this folder", KUI_KEY("title"), .font = KUI_FONT(KUI_F_STRONG),
-                     .width = KUI_GROW);
+            /* what the list is, said plainly (a person and an agent alike) */
+            kui_text(ui, own || pl->count == 0 ? "Playlist" : "In this folder", KUI_KEY("title"),
+                     .font = KUI_FONT(KUI_F_STRONG), .width = KUI_GROW);
             if (pl->count > 0)
                 kui_badge(ui, count, KUI_KEY("count"));
-            icon_button(ui, "close", ICON_PLAYLIST, "Hide the folder's videos",
+            icon_button(ui, "close", ICON_PLAYLIST, "Hide the playlist",
                         "Hide (Ctrl+L, Esc)", MSG_COMMAND, CMD_PLAYLIST, 0);
         }
+        /* the list's own tools: what is done most, as text a person reads
+         * and an agent finds by name; the rest is in the Playlist menu */
+        kui_row(ui, KUI_KEY("tools"), .width = KUI_GROW, .height = KUI_FIXED(36), .gap = 4,
+                .pad = { .left = 10, .right = 6 }, .align_y = KUI_CENTER) {
+            static const struct { const char *key, *label; enum command c; } tools[] = {
+                { "add", "Add", CMD_PLAYLIST_ADD },
+                { "remove", "Remove", CMD_PLAYLIST_REMOVE },
+                { "shuffle", "Shuffle", CMD_SHUFFLE },
+                { "repeat", "Repeat all", CMD_REPEAT_ALL },
+            };
+            for (size_t i = 0; i < sizeof tools / sizeof tools[0]; i++) {
+                enum command c = tools[i].c;
+                kui_button(ui, tools[i].label, .key = kui_key(tools[i].key), .msg = MSG_COMMAND,
+                           .value = (int32_t)c, .variant = KUI_BUTTON_FLAT,
+                           .checked = command_checked(c), .height = KUI_FIXED(28),
+                           .flags = command_flags(c));
+            }
+        }
         if (pl->count == 0) {
-            kui_empty(ui, "No videos here", player_loaded() ? "This folder has no other videos."
-                                                            : "Open a video first.",
+            kui_empty(ui, "The playlist is empty",
+                      player_loaded() ? "Add videos, a folder or a playlist file."
+                                      : "Open a video, or add videos here.",
                       KUI_KEY("empty"), .width = KUI_GROW, .height = KUI_GROW);
         } else {
             struct kui_range in;
             kui_list(ui, in, KUI_KEY("list"), .width = KUI_GROW, .height = KUI_GROW,
-                     .count = (uint32_t)pl->count, .value = (int32_t)at, .msg = MSG_PLAYLIST_ITEM,
-                     .item_height = 34, .flags = KUI_ARROWS_OUT, .name = "Videos") {
+                     .count = (uint32_t)pl->count, .value = (int32_t)(chosen >= 0 ? chosen : at),
+                     .msg = MSG_PLAYLIST_ITEM, .item_height = 34, .flags = KUI_ARROWS_OUT,
+                     .name = "Videos") {
                 for (uint32_t i = in.first; i < in.first + in.count && i < pl->count; i++)
                     kui_item(ui, .value = (int32_t)i, KUI_KEY_N("item", i),
                              .checked = (long)i == at) {
-                        kui_text(ui, pl->names[i], KUI_KEY("name"), .width = KUI_GROW,
+                        kui_text(ui, playlist_name(pl, i), KUI_KEY("name"), .width = KUI_GROW,
                                  .pad = { .left = 6 },
                                  .font = (long)i == at ? KUI_FONT(KUI_F_STRONG) : 0);
                     }
@@ -1300,6 +1411,30 @@ static void clear_dialog(kui_ui *ui)
     kui_close(ui);
 }
 
+/* Asked before the person's own list goes: clearing it, or opening a
+ * playlist file in its place. The videos themselves stay. */
+static void list_dialog(kui_ui *ui, bool clear)
+{
+    open_dialog(ui, clear ? "Clear the playlist?" : "Replace the playlist?", 200, true);
+    kui_text(ui, clear ? "Every video is taken out of the playlist. The videos themselves stay."
+                       : "The playlist file you choose takes the place of this playlist. "
+                         "Save this one first to keep it. The videos themselves stay.",
+             KUI_KEY("what"), .width = KUI_GROW, .flags = KUI_WRAP,
+             .color = KUI_TOKEN(KUI_C_TEXT_2));
+    kui_box(ui, .height = KUI_GROW);
+    kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW, .height = KUI_FIXED(32), .gap = 8,
+            .align_x = KUI_END) {
+        kui_button(ui, clear ? "Clear" : "Choose" ELLIPSIS, KUI_KEY("ok"),
+                   .variant = clear ? KUI_BUTTON_DANGER : KUI_BUTTON_PRIMARY,
+                   .msg = clear ? MSG_LIST_CLEAR_CONFIRM : MSG_LIST_REPLACE_CONFIRM,
+                   .width = KUI_FIXED(96), .height = KUI_FIXED(32), .flags = KUI_PERSON_ONLY);
+        kui_button(ui, "Cancel", KUI_KEY("cancel"),
+                   .variant = clear ? KUI_BUTTON_PRIMARY : KUI_BUTTON_NORMAL,
+                   .msg = MSG_DIALOG_CLOSE, .width = KUI_FIXED(96), .height = KUI_FIXED(32));
+    }
+    kui_close(ui);
+}
+
 static void dialog(kui_ui *ui)
 {
     switch (ui_s.dialog) {
@@ -1317,6 +1452,8 @@ static void dialog(kui_ui *ui)
     case DIALOG_SHORTCUTS:  shortcuts(ui); break;
     case DIALOG_ABOUT:      about(ui); break;
     case DIALOG_CLEAR:      clear_dialog(ui); break;
+    case DIALOG_CLEAR_LIST:   list_dialog(ui, true); break;
+    case DIALOG_REPLACE_LIST: list_dialog(ui, false); break;
     default:                break;
     }
 }
