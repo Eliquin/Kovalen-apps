@@ -67,9 +67,27 @@ $(BUILD)/video-test/sync.%:
 	@command -v ffmpeg >/dev/null || { echo "video: ffmpeg is needed for the test's clips"; exit 1; }
 	ffmpeg $(VIDEO_LONG_ARGS) $@
 
-test-video: $(BUILD)/video.kapp $(VIDEO_LONG)
+# The resume clips (selftest.c, check_resume; the window's cost, AUDIT.md):
+# 150 s of H.264 with x264's own group of pictures (a keyframe every 10 s,
+# B pictures) and AAC, 640x360 - a film's structure, small - as Matroska,
+# and the same streams copied into MP4 (whose index counts decode times).
+VIDEO_RESUME := $(BUILD)/video-test/resume.mkv $(BUILD)/video-test/resume.mp4
+VIDEO_RESUME_ARGS := -hide_banner -loglevel error -y \
+	-f lavfi -i testsrc2=size=640x360:rate=25:duration=150 \
+	-f lavfi -i sine=frequency=440:sample_rate=48000:duration=150 \
+	-c:v libx264 -preset veryfast -bf 3 -pix_fmt yuv420p -c:a aac -b:a 96k -ac 2
+
+$(BUILD)/video-test/resume.mkv:
+	@mkdir -p $(dir $@)
+	@command -v ffmpeg >/dev/null || { echo "video: ffmpeg is needed for the test's clips"; exit 1; }
+	ffmpeg $(VIDEO_RESUME_ARGS) $@
+
+$(BUILD)/video-test/resume.mp4: $(BUILD)/video-test/resume.mkv
+	ffmpeg -hide_banner -loglevel error -y -i $< -c copy $@
+
+test-video: $(BUILD)/video.kapp $(VIDEO_LONG) $(VIDEO_RESUME)
 	$(MAKE) --no-print-directory -C $(KOVALEN) test-one KTEST=app_packages \
-	    TEST_KAPPS="$(HERE)/$(BUILD)/video.kapp $(addprefix $(HERE)/,$(VIDEO_LONG))"
+	    TEST_KAPPS="$(HERE)/$(BUILD)/video.kapp $(addprefix $(HERE)/,$(VIDEO_LONG) $(VIDEO_RESUME))"
 
 # -----------------------------------------------------------------------------
 # Host fuzzing of the player's text from outside (video/fuzz/fuzz_text.c):

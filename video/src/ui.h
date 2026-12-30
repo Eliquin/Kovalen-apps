@@ -149,7 +149,7 @@ enum command {
     CMD_ROTATE_LEFT,
     /* View, Help */
     CMD_PLAYLIST, CMD_ALWAYS_CONTROLS, CMD_SETTINGS, CMD_SHORTCUTS, CMD_ABOUT,
-    CMD_CLEAR_HISTORY,
+    CMD_CLEAR_HISTORY, CMD_MENU_BAR, CMD_BOTTOM_BAR,
     /* Playlist */
     CMD_PLAYLIST_ADD, CMD_PLAYLIST_ADD_FOLDER, CMD_PLAYLIST_OPEN, CMD_PLAYLIST_SAVE,
     CMD_PLAYLIST_REMOVE, CMD_PLAYLIST_UP, CMD_PLAYLIST_DOWN, CMD_PLAYLIST_CLEAR, CMD_SHUFFLE,
@@ -198,6 +198,9 @@ enum {
     MSG_LIST_READ,                      /* a playlist task came back           */
     MSG_LIST_CLEAR_CONFIRM,             /* "Clear" in Clear the playlist       */
     MSG_LIST_REPLACE_CONFIRM,           /* "Open" in Replace the playlist      */
+    MSG_POPUP_VIEW,                     /* the right-click menu's View item:
+                                           its submenu opens                   */
+    MSG_POPUP_VIEW_CLOSE,               /* ... and closes (Esc, Left, away)    */
     MSG_SETTING = 100,                  /* + enum setting: a settings control  */
     /* the equaliser's dialog (agents too: it is the sound, like the volume) */
     MSG_EQ_ON = 200,                    /* its switch: .value 0 or 1           */
@@ -254,6 +257,17 @@ struct ui_state {
     char     goto_text[32], goto_problem[96];
     char     typed_path[VIDEO_PATH_MAX], typed_problem[160];
     bool     playlist_shown;
+    /* View > Menu bar, Bottom bar (kept in [view]): hidden, the window
+     * gives their room to the picture. While the menu bar is hidden, F10
+     * or Alt (or Alt+a menu's letter) shows it for a moment - "peek" -
+     * until the keyboard leaves it; the right-click menu's View submenu
+     * and Ctrl+M bring it back for good. */
+    bool     menu_bar_shown, bottom_bar_shown;
+    bool     menu_peek;
+    bool     peek_fresh;                /* the bar not described since the
+                                           peek began: the keyboard is not
+                                           on it yet (ui_view clears it)    */
+    bool     popup_view_open;           /* the right-click menu's View submenu */
     /* the messages on the picture */
     char     osd[200];
     uint64_t osd_until;
@@ -306,6 +320,12 @@ kui_id ui_eq_slider_id(int band);       /* EQ_BANDS: the preamp              */
 kui_id ui_eq_preset_id(int preset);
 kui_id ui_eq_switch_id(void);
 kui_id ui_menu_title_id(int menu);
+/* The right-click menu's View item, and an item of its submenu. */
+kui_id ui_popup_view_id(void);
+kui_id ui_popup_view_item_id(enum command c);
+/* Is the menu bar described (shown, or peeking; never in full screen)? */
+bool ui_menu_bar_described(void);
+bool ui_bottom_bar_described(void);
 /* The picture element's painter (picture.c) and what it shows. */
 extern const struct kui_painter *picture_painter(void);
 void picture_changed(void);             /* a new picture, or the shape/size */

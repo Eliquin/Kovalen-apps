@@ -127,6 +127,32 @@ kui_id ui_command_id(enum command c)
                         kui_key_n("cmd", (uint64_t)c));
 }
 
+kui_id ui_popup_view_id(void)
+{
+    return kui_child_id(kui_child_id(root_id(), kui_key_n("menu", ui_s.menu_generation)),
+                        kui_key("view"));
+}
+
+kui_id ui_popup_view_item_id(enum command c)
+{
+    return kui_child_id(kui_child_id(root_id(), kui_key_n("view-menu", ui_s.menu_generation)),
+                        kui_key_n("cmd", (uint64_t)c));
+}
+
+/* The commands' numbers stay below the indexed ranges. */
+_Static_assert(CMD_SIMPLE_COUNT <= CMD_AUDIO_FIRST, "commands overlap the indexed ranges");
+
+bool ui_menu_bar_described(void)
+{
+    return !ui_s.full_screen && (ui_s.menu_bar_shown || ui_s.menu_peek);
+}
+
+bool ui_bottom_bar_described(void)
+{
+    return ui_s.bottom_bar_shown && player_loaded() &&
+           (!ui_s.full_screen || ui_s.controls_shown);
+}
+
 kui_id ui_menu_item_id(enum command c)
 {
     return kui_child_id(kui_child_id(root_id(), kui_key_n("menu", ui_s.menu_generation)),
@@ -277,8 +303,14 @@ static const struct menu_item playlist_items[] = {
     { "Previous video", "Page Up", CMD_PREVIOUS_VIDEO },
     { "Next video", "Page Down", CMD_NEXT_VIDEO },
 };
+/* The window's parts, shown or hidden (the owner, 29 December 2026): the
+ * menu bar, the bottom bar and the playlist, each a check mark; the same
+ * three are the right-click menu's View submenu. */
 static const struct menu_item view_items[] = {
+    { "Menu bar", "Ctrl+M", CMD_MENU_BAR },
+    { "Bottom bar", "Ctrl+B", CMD_BOTTOM_BAR },
     { "Playlist", "Ctrl+L", CMD_PLAYLIST },
+    { NULL, NULL, 0 },
     { "Always show the controls in full screen", NULL, CMD_ALWAYS_CONTROLS },
     { NULL, NULL, 0 },
     { "Forget recent videos" ELLIPSIS, NULL, CMD_CLEAR_HISTORY },
@@ -438,12 +470,23 @@ static void menu(kui_ui *ui)
             item(ui, "Fill the window", NULL, CMD_FILL);
             item(ui, "Turn right", "Ctrl+T", CMD_ROTATE_RIGHT);
             kui_menu_separator(ui);
-            item(ui, "Playlist", "Ctrl+L", CMD_PLAYLIST);
-            item(ui, "Always show the controls in full screen", NULL, CMD_ALWAYS_CONTROLS);
+            /* View: the window's parts (its submenu, beside it) */
+            kui_menu_item(ui, "View", .key = kui_key("view"), .variant = KUI_MENU_ITEM_SUBMENU,
+                          .msg = MSG_POPUP_VIEW, .checked = ui_s.popup_view_open);
             item(ui, "Properties", "Ctrl+I", CMD_PROPERTIES);
             item(ui, "Settings" ELLIPSIS, NULL, CMD_SETTINGS);
             item(ui, "Keyboard shortcuts", "F1", CMD_SHORTCUTS);
         }
+        if (ui_s.popup_view_open)
+            kui_menu(ui, .key = kui_key_n("view-menu", ui_s.menu_generation),
+                     .placement = KUI_PLACE_RIGHT, .anchor = ui_popup_view_id(),
+                     .msg = MSG_POPUP_VIEW_CLOSE, .name = "View") {
+                item(ui, "Menu bar", "Ctrl+M", CMD_MENU_BAR);
+                item(ui, "Bottom bar", "Ctrl+B", CMD_BOTTOM_BAR);
+                item(ui, "Playlist", "Ctrl+L", CMD_PLAYLIST);
+                kui_menu_separator(ui);
+                item(ui, "Always show the controls in full screen", NULL, CMD_ALWAYS_CONTROLS);
+            }
     }
 }
 
@@ -482,6 +525,8 @@ static void commands(kui_ui *ui)
         { "Go to a time",     KUI_MOD_CTRL,                 'g',               CMD_GO_TO },
         { "Exit",             KUI_MOD_CTRL,                 'q',               CMD_EXIT },
         { "Playlist",         KUI_MOD_CTRL,                 'l',               CMD_PLAYLIST },
+        { "Menu bar",         KUI_MOD_CTRL,                 'm',               CMD_MENU_BAR },
+        { "Bottom bar",       KUI_MOD_CTRL,                 'b',               CMD_BOTTOM_BAR },
         { "Take it out of the playlist", 0,                 KUI_KEY_DELETE,    CMD_PLAYLIST_REMOVE },
         { "Move up in the playlist", KUI_MOD_ALT,           KUI_KEY_UP,        CMD_PLAYLIST_UP },
         { "Move down in the playlist", KUI_MOD_ALT,         KUI_KEY_DOWN,      CMD_PLAYLIST_DOWN },
@@ -1355,7 +1400,11 @@ static void shortcuts(kui_ui *ui)
         { "[ / ] / \\", "Slower / faster / normal speed" }, { "L", "Repeat a part (A-B)" },
         { "A", "Next sound track" }, { "- / +", "Sound earlier / later" },
         { "S", "Next subtitles" }, { "Z / X", "Subtitles earlier / later" },
-        { "F11, F, double-click", "Full screen" }, { "Esc", "Leave full screen" },
+        { "Double-click", "Play or pause (on the picture)" },
+        { "F11, F", "Full screen" }, { "Esc", "Leave full screen" },
+        { "Ctrl+M", "Show or hide the menu bar" },
+        { "F10, Alt", "The menu bar while it is hidden" },
+        { "Ctrl+B", "Show or hide the bottom bar" },
         { "Page Up / Down", "Previous / next video in the folder" },
         { "Ctrl+L, P", "The folder's videos" }, { "Ctrl+O", "Open" }, { "Ctrl+W", "Close" },
         { "Ctrl+I, I", "Properties" }, { "Ctrl+Shift+S", "Save this picture" },
@@ -1468,15 +1517,20 @@ void ui_view(kui_ui *ui, const void *state, void *user)
     kui_column(ui, KUI_KEY("video"), .width = KUI_GROW, .height = KUI_GROW,
                .background = KUI_TOKEN(KUI_C_WINDOW)) {
         commands(ui);
-        if (!ui_s.full_screen)
+        if (ui_menu_bar_described()) {
             menu_bar(ui);
+            /* a peeking bar is in this frame now: the keyboard reaches
+             * its title at this frame's end (kui_focus_soon), and from
+             * the next message on peek_end may look where it is */
+            ui_s.peek_fresh = false;
+        }
         kui_row(ui, KUI_KEY("main"), .width = KUI_GROW, .height = KUI_GROW) {
             kui_stack(ui, KUI_KEY("stage"), .width = KUI_GROW, .height = KUI_GROW,
                       .align_x = KUI_CENTER, .align_y = KUI_END,
                       .background = loaded ? KUI_ARGB(0xFF000000) : KUI_TOKEN(KUI_C_WINDOW)) {
                 if (loaded) {
                     picture(ui);
-                    if (ui_s.full_screen && ui_s.controls_shown)
+                    if (ui_s.full_screen && ui_bottom_bar_described())
                         controls_card(ui);
                 } else {
                     start_page(ui);
@@ -1485,7 +1539,7 @@ void ui_view(kui_ui *ui, const void *state, void *user)
             if (ui_s.playlist_shown && !ui_s.full_screen)
                 playlist_panel(ui);
         }
-        if (loaded && !ui_s.full_screen)
+        if (!ui_s.full_screen && ui_bottom_bar_described())
             controls_docked(ui);
     }
     menu(ui);

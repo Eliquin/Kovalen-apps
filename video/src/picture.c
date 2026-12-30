@@ -16,7 +16,7 @@
  * On top, in this order: text subtitles (the person's size; outlined, or
  * on a dark box), picture subtitles (PGS, DVD: where the disc puts them,
  * scaled with the picture), the big play / pause sign for a moment after
- * Space or a click, a message at the top left (the volume, a seek, a
+ * Space or a double-click, a message at the top left (the volume, a seek, a
  * track...) and, when a film stopped before its end, why.
  */
 #include <errno.h>
@@ -40,10 +40,8 @@ static struct {
     int     serial;
     int32_t pw, ph;
     int     rotation, flags;
-    uint64_t version;
     bool    valid;
 } made;
-static uint64_t changes;                /* picture_changed() */
 static struct gfx_surface big[2];       /* the flash's play and pause signs */
 static struct gfx_surface audio_sign;   /* the sound-only page's sign      */
 /* The window test's probe: a pixel of the picture, as painted, in the
@@ -101,8 +99,7 @@ const struct kui_painter *picture_painter(void)
 
 void picture_changed(void)
 {
-    changes++;
-    painter.version++;
+    painter.version++;                  /* kui paints the element again */
 }
 
 void picture_forget(void)
@@ -238,9 +235,11 @@ static bool make_shown(const struct picture *p, int32_t pw, int32_t ph)
     int flags = scaler_flags_for(player_scaler());
     if (flags <= 0)
         flags = SWS_BILINEAR;
+    /* Only what the scaled picture is made from counts: a message, the
+     * flash or the controls coming and going (picture_changed) repaint
+     * the element but copy from `shown` as it is (AUDIT.md, A3). */
     if (made.valid && made.frame == p->frame && made.pts == p->pts && made.serial == p->serial &&
-        made.pw == pw && made.ph == ph && made.rotation == rotation && made.flags == flags &&
-        made.version == changes)
+        made.pw == pw && made.ph == ph && made.rotation == rotation && made.flags == flags)
         return true;
     made.valid = false;
     if (scaler.flags != flags) {
@@ -270,7 +269,6 @@ static bool make_shown(const struct picture *p, int32_t pw, int32_t ph)
     made.ph = ph;
     made.rotation = rotation;
     made.flags = flags;
-    made.version = changes;
     made.valid = true;
     return true;
 }
@@ -400,7 +398,7 @@ static void paint(void *user, struct gfx_surface *s, struct gfx_rect r,
     if (player_loaded()) {
         /* subtitles above the controls while they show over the picture
          * (full screen; in a window the bar is docked under it) */
-        int32_t bottom = ui_s.full_screen && ui_s.controls_shown
+        int32_t bottom = ui_s.full_screen && ui_bottom_bar_described()
                                              ? r.y + r.h - ui_controls_height(scale)
                                              - kui_scaled(16, scale)
                                              : r.y + r.h - r.h / 14;

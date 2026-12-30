@@ -427,6 +427,7 @@ struct engine {
     bool             seek_pending;      /* until the reader has done it (all of it)  */
     unsigned         seek_requests;     /* counts requests: a newer one stays pending */
     double           seek_target;       /* absolute seconds                         */
+    bool             seek_near;         /* ... or the keyframe just before it        */
     int              seek_audio, seek_sub;
     double           target;            /* the last seek's target                   */
     int              audio_index;       /* the sound track playing (-1: none)       */
@@ -436,6 +437,8 @@ struct engine {
     bool             read_eof, video_eof, audio_eof;
     bool             seek_failed;       /* the last seek didn't work                */
     long             decoded, dropped, decode_errors;
+    long             seek_decoded;      /* pictures decoded before the last seek's
+                                           target, only to be dropped (the tests) */
     /* Where the pictures are due: engine_pick's clock at due_ns, for
      * due_serial (due_valid false while paused or before the first). The
      * video thread measures its lateness against it. */
@@ -496,6 +499,11 @@ bool engine_pick(struct engine *e, double clock, struct picture *cur);
 bool engine_take(struct engine *e, struct picture *cur);
 void picture_release(struct picture *p);
 void engine_seek(struct engine *e, double position);       /* from the start, s */
+/* The same, but starting at the keyframe at or before `position` when the
+ * file's index has one at most 10 s before it (going on where a film was
+ * stopped: the first picture at once, not after decoding to the exact
+ * place); else exactly there. */
+void engine_seek_near(struct engine *e, double position);
 void engine_pause(struct engine *e, bool paused);
 void engine_volume(struct engine *e, unsigned volume, bool muted);
 /* The equaliser: from the next sound decoded (the stream's buffer,
