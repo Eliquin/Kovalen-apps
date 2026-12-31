@@ -395,6 +395,8 @@ struct engine {
     struct engine_options opt;
     char             video_codec[32], audio_codec[32];
     bool             video_missing;     /* a video stream we have no decoder for    */
+    const char      *audio_removed;     /* the unplayable sound's format was removed
+                                           on purpose: the sentence (K1164), or NULL */
     /* For the person (Properties): the container, the bit rate, the
      * picture's frame rate and format, the sound's rate and channels. */
     char             container[48];

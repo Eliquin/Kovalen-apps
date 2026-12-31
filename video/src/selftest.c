@@ -28,7 +28,10 @@
  *   4. an .srt beside a copy of a clip (in /tmp), UTF-8 and then Latin-1:
  *      found, chosen, its text shown;
  *   5. every damaged clip in BADDIR, played as fast as it decodes: it
- *      opens or is refused, and ends by itself.
+ *      opens or is refused, and ends by itself; the files in the formats
+ *      Kovalen removed on purpose (K1164: RealMedia, H.261, Cinepak,
+ *      MS-MPEG-4 v2, Sorenson; /disk/Kovalen/avremoved): each refused
+ *      with the sentence naming its format.
  *   6. the player as a whole, each a child process of this one (the
  *      installed program again, AT_EXECFN): its command line (--help,
  *      refusing a wrong one); with clips and a desktop, the window check
@@ -78,6 +81,7 @@
 
 #define AV_DIR_DEFAULT  "/disk/Kovalen/av"
 #define BAD_DIR_DEFAULT "/disk/Kovalen/avbad"
+#define REMOVED_DIR     "/disk/Kovalen/avremoved"
 #define TMP_DIR         "/tmp/video-selftest"
 #define HELLO           "Hello from Kovalen."
 #define WAIT_LIMIT_MS   30000           /* any one step, at most (QEMU is slow) */
@@ -1515,6 +1519,49 @@ static void check_chooser_request(void)
 
 /* --------------------------------------------------------- 5. damaged clips */
 
+/* 5b. Files in the formats Kovalen's FFmpeg leaves out on purpose
+ * (Kovalen's K1164, av_removed.h; the test disk's Kovalen/avremoved,
+ * made by tests/make-video-clips.py): each is refused with the sentence
+ * that names its format and the rule - the container FFmpeg can no
+ * longer open (RealMedia, raw H.261) by its first bytes, a removed
+ * picture decoder in a kept container (Cinepak, MS-MPEG-4 v2 in AVI) by
+ * its stream, and a removed picture beside sound that still decodes
+ * (SVQ1 with PCM in MOV) refused too, not played as sound alone. */
+static void check_removed(void)
+{
+    static const struct { const char *name, *format; } cases[] = {
+        { "rv20-ra144.rm", "RealMedia video" },
+        { "h261.h261", "H.261 video" },
+        { "cinepak.avi", "Cinepak video" },
+        { "msmpeg4v2.avi", "MS-MPEG-4 v2 video" },
+        { "svq1-pcm.mov", "Sorenson video" },
+    };
+    int present = 0;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char path[512];
+        struct stat st;
+        snprintf(path, sizeof path, "%s/%s", REMOVED_DIR, cases[i].name);
+        if (stat(path, &st) != 0) {
+            printf("video selftest: no %s (the build machine's ffmpeg could not make it)\n",
+                   path);
+            continue;
+        }
+        present++;
+        struct engine e;
+        struct engine_options opt = { .fast = true };
+        char why[256] = "";
+        char want[160];
+        snprintf(want, sizeof want, "%s is not supported: its decoders were removed for "
+                 "security.", cases[i].format);
+        int err = engine_open(&e, path, &opt, false, why, sizeof why);
+        if (err == 0)
+            engine_close(&e);
+        CHECK(err < 0 && strcmp(why, want) == 0, "%s: wanted the refusal \"%s\", got \"%s\"",
+              cases[i].name, want, err < 0 ? why : "(it opened)");
+    }
+    printf("video selftest: %d files in removed formats refused by name\n", present);
+}
+
 static void check_damaged(const char *dir)
 {
     DIR *d = opendir(dir);
@@ -2661,6 +2708,7 @@ int video_selftest(int argc, char **argv)
         check_bitmap_clip(av, "h264-aac-dvdsub.mkv");
         check_external_srt(av);
         check_damaged(bad);
+        check_removed();
     }
     check_long_clips(list != NULL);
     fflush(stdout);

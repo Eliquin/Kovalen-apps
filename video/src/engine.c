@@ -65,6 +65,7 @@
 /* video.h (pthread, FFmpeg) before kovalen.h: its lib/string.h makes
  * memcpy a macro, which would break the C library headers that follow. */
 #include "video.h"
+#include "av_removed.h"     /* the formats Kovalen's FFmpeg left out (K1164) */
 #include "kovalen.h"
 
 #define QUEUE_BYTES_MAX   (48u << 20)   /* packets waiting, at most (both queues)  */
@@ -433,7 +434,11 @@ static double first_key_frame(struct engine *e)
     return at;
 }
 
-/* One seek to `from` (absolute seconds): 0, or FFmpeg's error. */
+/* One seek to `from` (absolute seconds): 0, or FFmpeg's error. The start
+ * itself, when both timestamp seeks refuse it, is the first byte: FFmpeg
+ * 9.1's FLV demuxer refuses a seek to 0 in a file whose first picture is
+ * at 0 (its index starts after that picture; found with a Sorenson H.263
+ * clip, K1164's tests), and Home would otherwise do nothing at all. */
 static int seek_once(struct engine *e, double from, bool unindexed)
 {
     if (unindexed && from <= e->start)
@@ -442,6 +447,8 @@ static int seek_once(struct engine *e, double from, bool unindexed)
     int err = avformat_seek_file(e->fmt, -1, INT64_MIN, ts, ts, 0);
     if (err < 0)                                    /* some demuxers only go this way */
         err = av_seek_frame(e->fmt, -1, ts, AVSEEK_FLAG_BACKWARD);
+    if (err < 0 && from <= e->start && !(e->fmt->iformat->flags & AVFMT_NO_BYTE_SEEK))
+        err = av_seek_frame(e->fmt, -1, 0, AVSEEK_FLAG_BYTE);
     return err;
 }
 
@@ -1798,9 +1805,15 @@ int engine_open(struct engine *e, const char *path, const struct engine_options 
 
     int err = avformat_open_input(&e->fmt, path, NULL, NULL);
     if (err < 0) {
-        snprintf(error, error_size, err == AVERROR(ENOENT) ? "The file is not there."
-                 : err == AVERROR_INVALIDDATA ? "This is not a video or sound file the player knows."
-                 : "The file can't be opened: %s.", av_err2str(err));
+        /* A container removed on purpose (RealMedia, raw H.261: K1164) is
+         * named with the rule, not called unknown. */
+        const char *removed = err == AVERROR_INVALIDDATA ? av_removed_file(path) : NULL;
+        if (removed != NULL)
+            snprintf(error, error_size, "%s.", removed);
+        else
+            snprintf(error, error_size, err == AVERROR(ENOENT) ? "The file is not there."
+                     : err == AVERROR_INVALIDDATA ? "This is not a video or sound file the player knows."
+                     : "The file can't be opened: %s.", av_err2str(err));
         engine_close(e);
         return -1;
     }
@@ -1823,6 +1836,16 @@ int engine_open(struct engine *e, const char *path, const struct engine_options 
         AVStream *st = e->fmt->streams[v];
         snprintf(e->video_codec, sizeof e->video_codec, "%s",
                  avcodec_get_name(st->codecpar->codec_id));
+        /* A film whose picture is in a format removed on purpose (Indeo,
+         * Cinepak, Sorenson ...: K1164) is refused, saying which format
+         * and why - not played as sound alone. */
+        const char *removed = avcodec_find_decoder(st->codecpar->codec_id) == NULL
+                              ? av_removed_codec(st->codecpar->codec_id) : NULL;
+        if (removed != NULL) {
+            snprintf(error, error_size, "%s.", removed);
+            engine_close(e);
+            return -1;
+        }
         e->vdec = open_decoder(st, opt->bitexact, why, sizeof why);
         if (e->vdec != NULL) {
             e->video_index = v;
@@ -1896,6 +1919,7 @@ int engine_open(struct engine *e, const char *path, const struct engine_options 
         } else if (type == AVMEDIA_TYPE_AUDIO && e->audio_codec[0] == '\0') {
             snprintf(e->audio_codec, sizeof e->audio_codec, "%s",
                      avcodec_get_name(st->codecpar->codec_id));
+            e->audio_removed = av_removed_codec(st->codecpar->codec_id);
         } else if (type == AVMEDIA_TYPE_SUBTITLE && e->sub_count < VIDEO_TRACKS_MAX &&
                    avcodec_find_decoder(st->codecpar->codec_id) != NULL) {
             struct track *t = &e->sub_tracks[e->sub_count++];
@@ -1919,6 +1943,8 @@ int engine_open(struct engine *e, const char *path, const struct engine_options 
     if (e->video_index < 0 && e->audio_index < 0) {
         if (e->video_missing)
             snprintf(error, error_size, "The video can't be played: %s.", why);
+        else if (e->audio_removed != NULL && !opt->no_audio)
+            snprintf(error, error_size, "%s.", e->audio_removed);
         else if (e->audio_codec[0] && !opt->no_audio)
             snprintf(error, error_size, "The sound can't be played: no decoder for %s.",
                      e->audio_codec);

@@ -596,6 +596,8 @@ static void open_file(const char *path)
         struct engine *e = &p.engine;
         if (e->video_missing)
             osd("The video (%s) can't be decoded here: only the sound plays.", e->video_codec);
+        else if (e->audio_index < 0 && e->audio_removed != NULL)
+            osd("%s: only the picture plays.", e->audio_removed);
         else if (e->audio_index < 0 && e->audio_codec[0])
             osd("The sound (%s) can't be decoded here: only the picture plays.", e->audio_codec);
         else if (e->sub_choice == SUB_EXTERNAL)

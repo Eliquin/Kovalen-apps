@@ -35,10 +35,11 @@
 
 /* Every container the player's FFmpeg reads (Kovalen's user/musl/
  * ffmpeg.mk): Matroska, MP4/QuickTime (3GP too), AVI (DivX), MPEG-TS,
- * MPEG-PS (DVD's .vob), raw MPEG video, Ogg, FLV and ASF (Windows Media:
- * its sound plays; its video needs a decoder Kovalen's FFmpeg doesn't
- * have yet, and the player says so). chooser_types() offers the common
- * ones of these (the chooser's request holds 63 bytes of them). */
+ * MPEG-PS (DVD's .vob), raw MPEG video, Ogg, FLV and ASF (Windows Media).
+ * RealMedia (.rm, .rmvb) is not among them: Kovalen removed its decoders
+ * for security (K1164), and opening one says so. chooser_types() offers
+ * the common ones of these (the chooser's request holds 63 bytes of
+ * them). */
 static const char *const endings[] = { "mkv", "mp4", "m4v", "mov", "3gp", "3g2", "avi", "divx",
                                        "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "vob", "m2v",
                                        "ogv", "flv", "asf", "wmv" };
